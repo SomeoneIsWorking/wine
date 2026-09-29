@@ -174,7 +174,11 @@ static const UINT_PTR host_page_mask = 0xfff;
 
 /* Note: these are Windows limits, you cannot change them. */
 static void *dos_space_start     = (void *)0x10000;         /* start of available DOS space (between 0 and 64K) */
+#ifdef WINE_HIGH_USER_SHARED_DATA
+static void *address_space_start = (void *)0x7000000000;  /* arm64 macOS reserves 4GB-0x7000000000 */
+#else
 static void *address_space_start = (void *)0x10000;
+#endif
 #ifdef _WIN64
 static void *address_space_limit = (void *)0x7fffffff0000;  /* top of the total available address space */
 static void *user_space_limit    = (void *)0x7fffffff0000;  /* top of the user address space */
@@ -191,7 +195,7 @@ static ULONG_PTR top_down_wow_offset;  /* offset for top-down randomization in w
 static struct file_view *arm64ec_view;
 
 ULONG_PTR user_space_wow_limit = 0;
-struct _KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
+struct _KUSER_SHARED_DATA *user_shared_data = (void *)MM_SHARED_USER_DATA_VA;
 
 /* TEB allocation blocks */
 static void *teb_block;
@@ -261,7 +265,12 @@ struct alloc_range
 };
 
 #ifdef _WIN64
+#ifdef WINE_HIGH_USER_SHARED_DATA
+/* nothing can be mapped below address_space_start: start empty there and grow up */
+static struct alloc_range low_range  = { (void *)0x7000000000, (void *)0x7000000000 };
+#else
 static struct alloc_range low_range  = { (void *)0x10000, (void *)0x200000000 };
+#endif
 static struct alloc_range high_range = { (void *)0x7ff600000000, (void *)0x7ff600000000 };
 #else
 static struct alloc_range low_range  = { (void *)0x10000, (void *)0x40000000 };
