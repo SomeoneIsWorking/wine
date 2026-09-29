@@ -2597,8 +2597,10 @@ static NTSTATUS map_pe_header( void *ptr, size_t size, size_t map_size, int fd, 
 static void *get_host_addr_space_limit(void)
 {
 #ifdef __APPLE__
-    /* See MACH_VM_MAX_ADDRESS_RAW in xnu osfmk/mach/arm/vm_param.h */
-    return (void *)0x7ffffe000000;
+    /* See MACH_VM_MAX_ADDRESS_RAW in xnu osfmk/mach/arm/vm_param.h. Stay 16MB below it:
+     * copyinstr() validates the full maximum length, so exec fails with EFAULT when
+     * argument or environment strings (e.g. on a thread stack) are near the top. */
+    return (void *)(0x7ffffe000000 - 0x1000000);
 #elif defined _WIN64
     UINT_PTR addr = (UINT_PTR)1 << 63;
 
