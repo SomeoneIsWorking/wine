@@ -1528,6 +1528,7 @@ static void *alloc_free_area( void *limit_low, void *limit_high, size_t size, in
         {
             if (mem_area_state( area ) != AREA_FREE) continue;
             start = ROUND_ADDR( (char *)mem_area_base( area ) + align_mask, align_mask );
+            if (start < limit_low) start = limit_low;
             if (start >= end || (char *)end - (char *)start < size) continue;
             if ((ptr = map_free_area( start, end, size, top_down, unix_prot, align_mask ))) return ptr;
         }
