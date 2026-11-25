@@ -112,7 +112,7 @@ __ASM_GLOBAL_FUNC( RtlCaptureContext,
 static NTSTATUS virtual_unwind( ULONG type, DISPATCHER_CONTEXT *dispatch, CONTEXT *context )
 {
     DISPATCHER_CONTEXT_NONVOLREG_ARM64 *nonvol_regs;
-    DWORD64 pc = context->Pc;
+    DWORD64 pc = context->Pc, sp = context->Sp, fp = context->Fp, lr = context->Lr;
     int i;
 
     dispatch->ScopeIndex = 0;
@@ -132,6 +132,12 @@ static NTSTATUS virtual_unwind( ULONG type, DISPATCHER_CONTEXT *dispatch, CONTEX
     {
         WARN( "exception data not found for pc %p, lr %p\n", (void *)pc, (void *)context->Lr );
         return STATUS_INVALID_DISPOSITION;
+    }
+    /* a frame that unwinds to itself would be unwound again the same way forever */
+    if (context->Pc == dispatch->ControlPc && context->Sp == sp && context->Fp == fp && context->Lr == lr)
+    {
+        ERR( "frame at pc %p sp %p does not unwind\n", (void *)dispatch->ControlPc, (void *)sp );
+        return STATUS_BAD_STACK;
     }
     return STATUS_SUCCESS;
 }
@@ -234,6 +240,11 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
     for (;;)
     {
         status = virtual_unwind( UNW_FLAG_EHANDLER, &dispatch, &context );
+        if (status == STATUS_BAD_STACK)
+        {
+            rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
+            break;
+        }
         if (status != STATUS_SUCCESS) return status;
 
     unwind_done:
@@ -508,6 +519,11 @@ void WINAPI RtlUnwindEx( PVOID end_frame, PVOID target_ip, EXCEPTION_RECORD *rec
     for (;;)
     {
         status = virtual_unwind( UNW_FLAG_UHANDLER, &dispatch, &new_context );
+        if (status == STATUS_BAD_STACK)
+        {
+            rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
+            break;
+        }
         if (status != STATUS_SUCCESS) raise_status( status, rec );
 
     unwind_done:
