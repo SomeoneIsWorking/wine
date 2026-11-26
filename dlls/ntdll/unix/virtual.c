@@ -5021,6 +5021,46 @@ done:
 
 
 /***********************************************************************
+ *           make_exception_frame_writable
+ *
+ * Check that an exception frame can be written at [base, base + size), making its pages writable
+ * the way a write fault would. The caller is a signal handler: a fault in its write of the frame
+ * couldn't be handled, and on macOS one with the handler's own signal, which is blocked, is never
+ * delivered but taken again and again. virtual_mutex must be held.
+ */
+static BOOL make_exception_frame_writable( char *base, size_t size )
+{
+    char *addr, *end = base + size;
+    BYTE vprot;
+
+    for (addr = ROUND_ADDR( base, page_mask ); addr < end; addr += page_size)
+    {
+        vprot = get_page_vprot( addr );
+        if (!(vprot & VPROT_COMMITTED) || (vprot & VPROT_GUARD) || !(vprot & (VPROT_WRITE | VPROT_WRITECOPY)))
+            return FALSE;
+    }
+    for (addr = ROUND_ADDR( base, host_page_mask ); addr < end; addr += host_page_size)
+    {
+        vprot = get_host_page_vprot( addr );
+        if (get_unix_prot( vprot ) & PROT_WRITE) continue;
+#ifdef WX_EXCLUSIVE_HOST
+        if (jit_view_count)
+        {
+            /* only the thread's own write window makes these writable */
+            struct file_view *view = find_view( addr, 0 );
+            if (view && is_jit_view( view )) return FALSE;
+        }
+        if (vprot & VPROT_EXECMODE) set_page_vprot_bits( addr, host_page_size, 0, VPROT_EXECMODE );
+#endif
+        if (vprot & VPROT_WRITEWATCH) set_page_vprot_bits( addr, host_page_size, 0, VPROT_WRITEWATCH );
+        if (mprotect_range( addr, host_page_size, 0, 0 )) return FALSE;
+        if (!(get_unix_prot( get_host_page_vprot( addr )) & PROT_WRITE)) return FALSE;
+    }
+    return TRUE;
+}
+
+
+/***********************************************************************
  *           virtual_setup_exception
  */
 void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t size, EXCEPTION_RECORD *rec )
@@ -5030,6 +5070,8 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
 
     if (!is_inside_thread_stack( data, stack, &stack_info ))
     {
+        BOOL writable;
+
         if (is_inside_signal_stack( data, stack ))
         {
             ERR( "nested exception on signal stack addr %p stack %p\n", rec->ExceptionAddress, stack );
@@ -5038,7 +5080,19 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
         WARN( "exception outside of stack limits addr %p stack %p (%p-%p-%p)\n",
               rec->ExceptionAddress, stack, data->teb->DeallocationStack,
               data->teb->Tib.StackLimit, data->teb->Tib.StackBase );
-        return stack - size;
+        stack -= size;
+        mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+        writable = (char *)stack_ptr >= (char *)size && make_exception_frame_writable( stack, size );
+        mutex_unlock( &virtual_mutex );
+        if (!writable)
+        {
+            /* Windows ends the process when it can't write an exception frame to the stack */
+            ERR( "no room for the exception frame of %x at %p, stack %p, terminating the process\n",
+                 rec->ExceptionCode, rec->ExceptionAddress, stack_ptr );
+            NtTerminateProcess( NtCurrentProcess(), rec->ExceptionCode );
+            abort_process( rec->ExceptionCode );
+        }
+        return stack;
     }
 
     stack -= size;
