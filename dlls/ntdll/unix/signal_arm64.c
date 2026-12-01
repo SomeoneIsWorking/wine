@@ -70,6 +70,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(seh);
 struct arm64_thread_data
 {
     BOOL suspend_pending;
+    volatile BOOL set_context_pending;  /* syscall_dispatcher_return_slowpath() waits for usr2_handler */
 };
 
 C_ASSERT( sizeof(struct arm64_thread_data) <= sizeof(((struct teb_data *)0)->cpu_data) );
@@ -1611,12 +1612,15 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     struct syscall_frame *frame = get_syscall_frame( data );
     DWORD i;
 
-    if (!is_inside_syscall( data, SP_sig(sigcontext) ) ||
+    /* only the thread's own syscall_dispatcher_return_slowpath() asks for this, ignore one meant for another thread */
+    if (!arm64_thread_data( data )->set_context_pending ||
+        !is_inside_syscall( data, SP_sig(sigcontext) ) ||
         !frame)
     {
         leave_handler( data, sigcontext );
         return;
     }
+    arm64_thread_data( data )->set_context_pending = FALSE;
 
     if (is_emulated_code( frame->pc ))
     {
@@ -1728,10 +1732,32 @@ void signal_init_process( TEB *teb )
  */
 void syscall_dispatcher_return_slowpath(void)
 {
+    struct arm64_thread_data *thread_data = arm64_thread_data( get_thread_data() );
+    sigset_t mask;
+    unsigned int i;
+
+    /* usr2_handler() switches to the frame's context, so this doesn't return. Returning would make the
+     * dispatcher restore the frame without x16 and x17, which would then hold the pc and the sp.
+     * On macOS the signal can be held back: another library's sigprocmask() sets the mask of every
+     * thread, and with a debugger attached the kernel can give this thread another thread's signal.
+     * So enter the kernel again until the handler has run, unblocking SIGUSR2 each time, since
+     * another sigprocmask() can block it again in between; a return to user code doesn't keep it
+     * blocked. pthread_kill(), not raise(): raise() falls back to a signal for the process. */
 #ifdef __APPLE__
     os_set_custom_x18_abi_enabled( false );
 #endif
-    raise( SIGUSR2 );
+    thread_data->set_context_pending = TRUE;
+    sigemptyset( &mask );
+    sigaddset( &mask, SIGUSR2 );
+    for (i = 0;; i++)
+    {
+        int ret;
+
+        pthread_sigmask( SIG_UNBLOCK, &mask, NULL );
+        ret = pthread_kill( pthread_self(), SIGUSR2 );
+        if (i == 1000) ERR( "SIGUSR2 not delivered after %u tries, pthread_kill returned %d\n", i, ret );
+        sched_yield();
+    }
 }
 
 /***********************************************************************
