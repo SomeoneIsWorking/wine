@@ -694,6 +694,17 @@ static BOOL addrinfo_in_list( const struct WS_addrinfo *list, const struct WS_ad
     return FALSE;
 }
 
+/* The canonical name to return for a result. With AI_CANONNAME, macOS's getaddrinfo leaves
+ * ai_canonname NULL for a numeric host, where glibc and Windows return the name as given; callers
+ * such as wineboot's create_computer_name_keys read it unchecked. */
+static const char *canonname_from_unix( const struct addrinfo *src, const struct addrinfo *first,
+                                        const char *node, int flags )
+{
+    if (src->ai_canonname) return src->ai_canonname;
+    if (src == first && (flags & AI_CANONNAME) && node) return node;
+    return NULL;
+}
+
 static NTSTATUS unix_getaddrinfo( void *args )
 {
 #ifdef HAVE_GETADDRINFO
@@ -757,9 +768,11 @@ static NTSTATUS unix_getaddrinfo( void *args )
 
     for (src = unix_info; src != NULL; src = src->ai_next)
     {
+        const char *canonname = canonname_from_unix( src, unix_info, params->node, unix_hints.ai_flags );
+
         needed_size += sizeof(struct WS_addrinfo);
-        if (src->ai_canonname)
-            needed_size += strlen( src->ai_canonname ) + 1;
+        if (canonname)
+            needed_size += strlen( canonname ) + 1;
         needed_size += sockaddr_from_unix( (const union unix_sockaddr *)src->ai_addr, NULL, 0 );
     }
 
@@ -776,6 +789,7 @@ static NTSTATUS unix_getaddrinfo( void *args )
 
     for (src = unix_info; src != NULL; src = src->ai_next)
     {
+        const char *canonname = canonname_from_unix( src, unix_info, params->node, unix_hints.ai_flags );
         void *next = dst + 1;
 
         dst->ai_flags = addrinfo_flags_from_unix( src->ai_flags );
@@ -790,12 +804,12 @@ static NTSTATUS unix_getaddrinfo( void *args )
             dst->ai_socktype = socktype_from_unix( src->ai_socktype );
             dst->ai_protocol = protocol_from_unix( src->ai_protocol );
         }
-        if (src->ai_canonname)
+        if (canonname)
         {
-            size_t len = strlen( src->ai_canonname ) + 1;
+            size_t len = strlen( canonname ) + 1;
 
             dst->ai_canonname = next;
-            memcpy( dst->ai_canonname, src->ai_canonname, len );
+            memcpy( dst->ai_canonname, canonname, len );
             next = dst->ai_canonname + len;
         }
 
