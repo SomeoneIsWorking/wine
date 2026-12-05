@@ -2519,6 +2519,15 @@ static FORCEINLINE struct _TEB * WINAPI NtCurrentTeb(void)
 {
     return (struct _TEB *)__readfsdword( 0x18 );
 }
+#elif (defined(__aarch64__) || defined(__arm64ec__)) && (defined(__GNUC__) || defined(__clang__)) && defined(WINE_TEB_TSD_SLOT)
+/* arm64 macOS zeroes x18 on context switches; Wine keeps the TEB in a fixed pthread key there,
+ * read through TPIDRRO_EL0 (low 3 bits are the CPU number) */
+static FORCEINLINE struct _TEB * WINAPI NtCurrentTeb(void)
+{
+    unsigned long long tsd;
+    __asm__("mrs %0, tpidrro_el0" : "=r" (tsd));
+    return ((struct _TEB **)(tsd & ~7ull))[WINE_TEB_TSD_SLOT];
+}
 #elif (defined(__aarch64__) || defined(__arm64ec__)) && defined(__GNUC__)
 register struct _TEB *__wine_current_teb __asm__("x18");
 static FORCEINLINE struct _TEB * WINAPI NtCurrentTeb(void)

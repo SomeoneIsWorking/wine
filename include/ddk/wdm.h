@@ -1253,6 +1253,12 @@ typedef enum _ALTERNATIVE_ARCHITECTURE_TYPE
 #define NX_SUPPORT_POLICY_OPTIN         2
 #define NX_SUPPORT_POLICY_OPTOUT        3
 
+/* Where Wine maps KUSER_SHARED_DATA. Windows has it at 0x7ffe0000 on every architecture, but an
+ * arm64 macOS process can't map anything below 4 GB, so that build moves it up. */
+#ifndef WINE_USER_SHARED_DATA
+#define WINE_USER_SHARED_DATA 0x7ffe0000
+#endif
+
 typedef struct _KUSER_SHARED_DATA {
     ULONG TickCountLowDeprecated;                          /* 0x000 */
     ULONG TickCountMultiplier;                             /* 0x004 */

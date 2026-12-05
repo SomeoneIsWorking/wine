@@ -330,7 +330,7 @@ static const ptrdiff_t max_try_map_step = 0x40000000;
 static BOOL increase_try_map_step = TRUE;
 
 ULONG_PTR user_space_wow_limit = 0;
-struct _KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
+struct _KUSER_SHARED_DATA *user_shared_data = (void *)WINE_USER_SHARED_DATA;
 
 /* TEB allocation blocks */
 static void *teb_block;
@@ -4336,7 +4336,12 @@ TEB *virtual_alloc_first_teb(void)
         exit(1);
     }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+    /* nothing can be mapped below 4 GB here, and there is no 32-bit code to reach the TEBs */
+    NtAllocateVirtualMemory( NtCurrentProcess(), &teb_block, 0, &total,
+#else
     NtAllocateVirtualMemory( NtCurrentProcess(), &teb_block, is_win64 ? limit_2g - 1 : 0, &total,
+#endif
                              MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE );
     teb_block_pos = 30;
     ptr = (char *)teb_block + 30 * block_size;
@@ -4344,7 +4349,33 @@ TEB *virtual_alloc_first_teb(void)
     NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&ptr, 0, &data_size, MEM_COMMIT, PAGE_READWRITE );
     peb = (PEB *)((char *)teb_block + 31 * block_size + (is_win64 ? 0 : page_size));
     teb = init_teb( ptr, FALSE );
+#ifdef WINE_TEB_TSD_SLOT
+    {
+        /* NtCurrentTeb() and the assembly read this key at a fixed slot (wine/asm.h): take keys
+           until it comes up, then give the others back */
+        pthread_key_t spare[WINE_TEB_TSD_SLOT];
+        unsigned int count = 0, i;
+
+        for (;;)
+        {
+            if (pthread_key_create( &teb_key, NULL ))
+            {
+                ERR( "wine: no pthread keys left before key %u\n", WINE_TEB_TSD_SLOT );
+                exit(1);
+            }
+            if (teb_key == WINE_TEB_TSD_SLOT) break;
+            if (teb_key > WINE_TEB_TSD_SLOT || count == ARRAY_SIZE(spare))
+            {
+                ERR( "wine: pthread key %u is already taken (got %lu)\n", WINE_TEB_TSD_SLOT, (unsigned long)teb_key );
+                exit(1);
+            }
+            spare[count++] = teb_key;
+        }
+        for (i = 0; i < count; i++) pthread_key_delete( spare[i] );
+    }
+#else
     pthread_key_create( &teb_key, NULL );
+#endif
     pthread_setspecific( teb_key, teb );
     return teb;
 }

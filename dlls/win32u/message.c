@@ -89,7 +89,7 @@ static BOOL steam_overlay_suppresses_hardware_input(UINT flags, const INPUT *inp
            NtWaitForSingleObject( steam_overlay_event, FALSE, &timeout ) == STATUS_WAIT_0;
 }
 
-static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
+static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)WINE_USER_SHARED_DATA;
 
 static LONG atomic_load_long( const volatile LONG *ptr )
 {

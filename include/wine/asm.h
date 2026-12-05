@@ -318,4 +318,19 @@
                        "bx r0" )
 #endif
 
+#if defined(__aarch64__) || defined(__arm64ec__)
+/* Load the current TEB into reg. Windows keeps it in x18, but macOS zeroes x18 whenever a thread
+ * is switched out, so the arm64 macOS build keeps it in pthread key WINE_TEB_TSD_SLOT instead,
+ * read through TPIDRRO_EL0 (the thread's pthread data; the low 3 bits hold the CPU number). */
+#ifdef WINE_TEB_TSD_SLOT
+#define __ASM_STR2(x) #x
+#define __ASM_STR(x) __ASM_STR2(x)
+#define __ASM_LOAD_TEB(reg) "mrs " reg ", tpidrro_el0\n\t" \
+    "and " reg ", " reg ", #~7\n\t" \
+    "ldr " reg ", [" reg ", #(" __ASM_STR(WINE_TEB_TSD_SLOT) "*8)]\n\t"
+#else
+#define __ASM_LOAD_TEB(reg) "mov " reg ", x18\n\t"
+#endif
+#endif
+
 #endif  /* __WINE_WINE_ASM_H */
