@@ -981,7 +981,7 @@ static void load_steam_overlay(const char *unix_lib_path)
     p = preload;
     while (*(preload = p))
     {
-        p = strchrnul( preload, ':' );
+        if (!(p = strchr( preload, ':' ))) p = preload + strlen( preload );
         len = p - preload;
         if (*p) ++p;
         if (len + 1 > sizeof(path)) continue;
