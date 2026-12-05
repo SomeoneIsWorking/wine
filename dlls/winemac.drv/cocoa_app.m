@@ -224,6 +224,14 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void) transformProcessToForeground:(BOOL)activateIfTransformed
     {
+        /* Drawn inside Painted Wall's window: no Dock icon, menu bar or activation of our own. */
+        if (macdrv_embed_active())
+        {
+            if ([NSApp activationPolicy] != NSApplicationActivationPolicyAccessory)
+                [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+            return;
+        }
+
         if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular)
         {
             NSMenu* mainMenu;
@@ -906,6 +914,13 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void) updateCursor:(BOOL)force
     {
+        if (macdrv_embed_active())
+        {
+            /* Painted Wall shows or hides the cursor over the game; the system cursor is left alone */
+            macdrv_embed_cursor_hidden(clientWantsCursorHidden);
+            return;
+        }
+
         if (force || lastTargetWindow)
         {
             if (clientWantsCursorHidden && !cursorHidden)
@@ -1980,6 +1995,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
         NSDictionary *userInfo;
 
         if ([NSApp isActive]) return;  /* Nothing to do. */
+        if (macdrv_embed_active()) return;  /* Painted Wall has the foreground */
 
         if (!ignore ||
             ![NSApplication instancesRespondToSelector:@selector(yieldActivationToApplication:)])
@@ -2491,6 +2507,11 @@ void macdrv_set_cursor(CFStringRef name, CFArrayRef frames)
  */
 int macdrv_get_cursor_position(CGPoint *pos)
 {
+    __block BOOL embedded = FALSE;
+
+    OnMainThread(^{ embedded = macdrv_embed_get_cursor(pos); });
+    if (embedded) return TRUE;
+
     OnMainThread(^{
         NSPoint location = [NSEvent mouseLocation];
         location = [[WineApplicationController sharedController] flippedMouseLocation:location];
@@ -2511,7 +2532,9 @@ int macdrv_set_cursor_position(CGPoint pos)
     __block int ret;
 
     OnMainThread(^{
-        ret = [[WineApplicationController sharedController] setCursorPosition:cgpoint_mac_from_win(pos)];
+        /* embedded: only the position Wine reports moves; the user's pointer stays put */
+        if (macdrv_embed_set_cursor(pos)) ret = TRUE;
+        else ret = [[WineApplicationController sharedController] setCursorPosition:cgpoint_mac_from_win(pos)];
     });
 
     return ret;
@@ -2527,6 +2550,9 @@ int macdrv_set_cursor_position(CGPoint pos)
 int macdrv_clip_cursor(CGRect r)
 {
     __block int ret;
+
+    /* embedded: clipping would detach the user's own pointer; Painted Wall sends relative motion instead */
+    if (macdrv_embed_active()) return TRUE;
 
     OnMainThread(^{
         WineApplicationController* controller = [WineApplicationController sharedController];
