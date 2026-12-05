@@ -1103,6 +1103,51 @@ static NTSTATUS unix_get_mix_format(void *args)
     return STATUS_SUCCESS;
 }
 
+/* Capture format check without an input AudioUnit. Attaching a device to an input unit can block
+ * indefinitely in coreaudiod (seen on macOS 26 with the built-in microphone, in and out of Wine), and
+ * winmm checks every endpoint's format at start-up, so a game that never records hung before its
+ * first frame. This makes the same decision as ca_setup_audiounit: the request has to be a valid
+ * format and an AudioConverter has to bridge it from the device's rate. */
+static HRESULT ca_check_capture_format(AudioDeviceID dev_id, const WAVEFORMATEX *fmt)
+{
+    const AudioObjectPropertyAddress addr =
+    {
+        .mScope = kAudioObjectPropertyScopeGlobal,
+        .mElement = kAudioObjectPropertyElementMain,
+        .mSelector = kAudioDevicePropertyNominalSampleRate,
+    };
+    AudioStreamBasicDescription desc, dev_desc;
+    AudioConverterRef converter;
+    Float64 rate;
+    UInt32 size = sizeof(rate);
+    BOOL fenv_stored = TRUE;
+    fenv_t fenv;
+    OSStatus sc;
+    HRESULT hr;
+
+    if(FAILED(hr = ca_get_audiodesc(&desc, fmt)))
+        return hr;
+    if(AudioObjectGetPropertyData(dev_id, &addr, 0, NULL, &size, &rate) != noErr || rate <= 0)
+        rate = desc.mSampleRate;
+    dev_desc = desc;
+    dev_desc.mSampleRate = rate;
+
+    /* AudioConverterNew requires divide-by-zero SSE exceptions to be masked */
+    if(feholdexcept(&fenv)){
+        WARN("Failed to store fenv state\n");
+        fenv_stored = FALSE;
+    }
+    sc = AudioConverterNew(&dev_desc, &desc, &converter);
+    if(fenv_stored && fesetenv(&fenv))
+        WARN("Failed to restore fenv state\n");
+    if(sc != noErr){
+        WARN("Couldn't create audio converter: %x\n", (int)sc);
+        return osstatus_to_hresult(sc);
+    }
+    AudioConverterDispose(converter);
+    return S_OK;
+}
+
 static NTSTATUS unix_is_format_supported(void *args)
 {
     struct is_format_supported_params *params = args;
@@ -1110,6 +1155,11 @@ static NTSTATUS unix_is_format_supported(void *args)
     AudioConverterRef converter;
     AudioComponentInstance unit;
     const AudioDeviceID dev_id = dev_id_from_device(params->device);
+
+    if(params->flow == eCapture){
+        params->result = ca_check_capture_format(dev_id, params->fmt_in);
+        return STATUS_SUCCESS;
+    }
 
     unit = get_audiounit(params->flow, dev_id);
 
