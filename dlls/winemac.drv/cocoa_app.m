@@ -276,8 +276,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
                 title = [NSString stringWithFormat:WineLocalizedString(STRING_MENU_ITEM_QUIT_APPNAME), bundleName];
             else
                 title = WineLocalizedString(STRING_MENU_ITEM_QUIT);
+            // Plain Command-Q, as in any Mac app, so a game is quit the way everything else is.
+            // A Windows program loses Alt-Q, which Command-Q would otherwise send it.
             item = [submenu addItemWithTitle:title action:@selector(terminate:) keyEquivalent:@"q"];
-            [item setKeyEquivalentModifierMask:NSEventModifierFlagCommand | NSEventModifierFlagOption];
             item = [[[NSMenuItem alloc] init] autorelease];
             [item setTitle:WineLocalizedString(STRING_MENU_WINE)];
             [item setSubmenu:submenu];
