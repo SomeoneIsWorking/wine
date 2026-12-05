@@ -217,6 +217,9 @@ extern int macdrv_clip_cursor(CGRect rect);
 
 /* drawing inside Painted Wall's window (cocoa_window.m) */
 extern int macdrv_embed_active(void);
+extern void macdrv_view_embed_gl_frame(macdrv_view v, void *surface);
+extern void macdrv_embed_present_opengl(macdrv_opengl_context c, macdrv_view v, int width, int height);
+extern int macdrv_embed_dump_opengl(macdrv_opengl_context c, const char *path, char *summary, int size);
 extern int macdrv_embed_get_screen(int *width, int *height);
 extern int macdrv_embed_get_cursor(CGPoint *pos);
 extern int macdrv_embed_set_cursor(CGPoint pos);

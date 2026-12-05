@@ -20,6 +20,8 @@
 
 #define GL_SILENCE_DEPRECATION
 #include <OpenGL/gl.h>
+#include <IOSurface/IOSurface.h>
+#include <dlfcn.h>
 #import "cocoa_opengl.h"
 
 #include "macdrv_cocoa.h"
@@ -45,6 +47,9 @@
 
     - (void) dealloc
     {
+        int i;
+        for (i = 0; i < 2; i++)
+            if (embed_surface[i]) CFRelease(embed_surface[i]);
         [[self view] release];
         [latentView release];
         [super dealloc];
@@ -343,4 +348,138 @@ void macdrv_flush_opengl_context(macdrv_opengl_context c)
     macdrv_update_opengl_context(c);
     [context flushBuffer];
 }
+}
+
+
+/***********************************************************************
+ *              macdrv_embed_present_opengl
+ *
+ * Embedded in Painted Wall, a window is shown through a CALayerHost of its layer
+ * tree, and AppKit's GL backing layer (_NSOpenGLViewBackingLayer) composites
+ * from a private surface that doesn't come through it: the game draws but
+ * Painted Wall shows black.  So each frame the back buffer is copied on the GPU
+ * into one of two IOSurfaces, which is then shown in a plain layer over the
+ * view (macdrv_view_embed_gl_frame).  Called on the swapping thread with the
+ * context current, before the swap; GL state touched is put back.
+ */
+void macdrv_embed_present_opengl(macdrv_opengl_context c, macdrv_view v, int width, int height)
+{
+@autoreleasepool
+{
+    WineOpenGLContext *context = (WineOpenGLContext*)c;
+    static void (*p_gen_framebuffers)(GLsizei, GLuint*);
+    static void (*p_bind_framebuffer)(GLenum, GLuint);
+    static void (*p_framebuffer_texture_2d)(GLenum, GLenum, GLenum, GLuint, GLint);
+    static void (*p_blit_framebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+    static dispatch_once_t once;
+    GLint read_fbo = 0, draw_fbo = 0, read_buffer = GL_BACK, texture = 0;
+    GLboolean scissor;
+    int i, index;
+
+    dispatch_once(&once, ^{
+        p_gen_framebuffers = dlsym(RTLD_DEFAULT, "glGenFramebuffers");
+        p_bind_framebuffer = dlsym(RTLD_DEFAULT, "glBindFramebuffer");
+        p_framebuffer_texture_2d = dlsym(RTLD_DEFAULT, "glFramebufferTexture2D");
+        p_blit_framebuffer = dlsym(RTLD_DEFAULT, "glBlitFramebuffer");
+    });
+    if (!v || width <= 0 || height <= 0 || !p_gen_framebuffers || !p_bind_framebuffer ||
+        !p_framebuffer_texture_2d || !p_blit_framebuffer)
+        return;
+
+    glGetIntegerv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &read_fbo);
+    glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &draw_fbo);
+    glGetIntegerv(GL_READ_BUFFER, &read_buffer);
+    glGetIntegerv(0x84F6 /* GL_TEXTURE_BINDING_RECTANGLE */, &texture);
+    scissor = glIsEnabled(GL_SCISSOR_TEST);
+
+    if (context->embed_width != width || context->embed_height != height)
+    {
+        NSDictionary *properties = @{
+            (id)kIOSurfaceWidth: @(width),
+            (id)kIOSurfaceHeight: @(height),
+            (id)kIOSurfaceBytesPerElement: @4,
+            (id)kIOSurfacePixelFormat: @((unsigned int)'BGRA'),
+        };
+
+        for (i = 0; i < 2; i++)
+        {
+            if (context->embed_surface[i]) CFRelease(context->embed_surface[i]);
+            context->embed_surface[i] = IOSurfaceCreate((CFDictionaryRef)properties);
+            if (!context->embed_texture[i]) glGenTextures(1, &context->embed_texture[i]);
+            if (!context->embed_fbo[i]) p_gen_framebuffers(1, &context->embed_fbo[i]);
+            glBindTexture(GL_TEXTURE_RECTANGLE_ARB, context->embed_texture[i]);
+            if (context->embed_surface[i])
+                CGLTexImageIOSurface2D(context.CGLContextObj, GL_TEXTURE_RECTANGLE_ARB, GL_RGBA, width, height,
+                                       GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, context->embed_surface[i], 0);
+            p_bind_framebuffer(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, context->embed_fbo[i]);
+            p_framebuffer_texture_2d(0x8CA9, 0x8CE0 /* GL_COLOR_ATTACHMENT0 */, GL_TEXTURE_RECTANGLE_ARB,
+                                     context->embed_texture[i], 0);
+        }
+        glBindTexture(GL_TEXTURE_RECTANGLE_ARB, texture);
+        context->embed_width = width;
+        context->embed_height = height;
+    }
+
+    index = context->embed_index;
+    if (context->embed_surface[index])
+    {
+        p_bind_framebuffer(0x8CA8 /* GL_READ_FRAMEBUFFER */, 0);
+        glReadBuffer(GL_BACK);
+        p_bind_framebuffer(0x8CA9, context->embed_fbo[index]);
+        glDisable(GL_SCISSOR_TEST);
+        /* GL's rows run bottom up, a layer's contents top down */
+        p_blit_framebuffer(0, 0, width, height, 0, height, width, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glFlush();
+        macdrv_view_embed_gl_frame(v, context->embed_surface[index]);
+        context->embed_index = !index;
+    }
+
+    if (scissor) glEnable(GL_SCISSOR_TEST);
+    p_bind_framebuffer(0x8CA8, read_fbo);
+    p_bind_framebuffer(0x8CA9, draw_fbo);
+    glReadBuffer(read_buffer);
+}
+}
+
+
+/***********************************************************************
+ *              macdrv_embed_dump_opengl
+ *
+ * Frame probe (WINEMAC_FRAME_DUMP) for an embedded window: saves the
+ * IOSurface last handed to the layer Painted Wall shows as a .ppm at path and
+ * summarises it, so the probe covers the frame up to the hosted layer tree.
+ */
+int macdrv_embed_dump_opengl(macdrv_opengl_context c, const char *path, char *summary, int size)
+{
+    WineOpenGLContext *context = (WineOpenGLContext*)c;
+    IOSurfaceRef surface = context->embed_surface[!context->embed_index];
+    unsigned long long lit = 0, sum[3] = {0}, pixels;
+    size_t width, height, stride, x, y;
+    const unsigned char *base, *row;
+    FILE *file;
+
+    if (!surface || !context->embed_width) return 0;
+    glFinish();
+    if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL)) return 0;
+    width = IOSurfaceGetWidth(surface);
+    height = IOSurfaceGetHeight(surface);
+    stride = IOSurfaceGetBytesPerRow(surface);
+    base = IOSurfaceGetBaseAddress(surface);
+    file = fopen(path, "wb");
+    if (file) fprintf(file, "P6\n%zu %zu\n255\n", width, height);
+    for (y = 0; y < height; y++)
+        for (x = 0, row = base + y * stride; x < width; x++, row += 4)
+        {
+            unsigned char rgb[3] = { row[2], row[1], row[0] };   /* BGRA */
+            sum[0] += rgb[0]; sum[1] += rgb[1]; sum[2] += rgb[2];
+            if (rgb[0] > 8 || rgb[1] > 8 || rgb[2] > 8) lit++;
+            if (file) fwrite(rgb, 1, 3, file);
+        }
+    if (file) fclose(file);
+    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+    pixels = (unsigned long long)width * height;
+    snprintf(summary, size, "embed layer IOSurface %zux%zu lit %.1f%% mean %llu,%llu,%llu -> %s", width, height,
+             pixels ? 100.0 * lit / pixels : 0.0, pixels ? sum[0] / pixels : 0, pixels ? sum[1] / pixels : 0,
+             pixels ? sum[2] / pixels : 0, file ? path : "(not written)");
+    return 1;
 }

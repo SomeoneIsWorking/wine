@@ -2763,7 +2763,8 @@ static void *macdrv_get_proc_address(const char *name)
  * is read back, saved
  * as <folder>/frame-<pid>-<swap>.ppm (frame-<pid>-latest.ppm is kept
  * current too) and summarised on stderr: its size and how much of it isn't
- * black.  Runs on the swapping thread with the game's context current, and
+ * black.  Embedded in Painted Wall, the frame handed to the layer Painted Wall shows is
+ * saved and summarised too (embed-<pid>-<swap>.ppm).  Runs on the swapping thread with the game's context current, and
  * puts back every piece of GL state it touches.
  */
 static void frame_dump(struct macdrv_context *context)
@@ -2856,6 +2857,16 @@ static void frame_dump(struct macdrv_context *context)
             swap, context->draw_hwnd, width, height, 100.0 * lit / ((double)width * height),
             sum[0] / ((unsigned long long)width * height), sum[1] / ((unsigned long long)width * height),
             sum[2] / ((unsigned long long)width * height), read_fbo, error, file ? path : "(not written)");
+    if (context->draw_view && macdrv_embed_active())
+    {
+        char summary[1200];
+
+        snprintf(path, sizeof(path), "%s/embed-%d-%06u.ppm", folder, getpid(), swap);
+        if (macdrv_embed_dump_opengl(context->context, path, summary, sizeof(summary)))
+            fprintf(stderr, "winemac frame-dump: swap %u %s\n", swap, summary);
+        else
+            fprintf(stderr, "winemac frame-dump: swap %u embedded, but no frame handed to Painted Wall's layer yet\n", swap);
+    }
     free(pixels);
 }
 
@@ -2866,6 +2877,15 @@ static BOOL macdrv_surface_swap(struct opengl_drawable *base)
     TRACE("%s context %p/%p/%p\n", debugstr_opengl_drawable(base), context, (context ? context->context : NULL),
           (context ? context->cglcontext : NULL));
 
+    if (context && context->draw_view && macdrv_embed_active())
+    {
+        RECT client;
+
+        if (NtUserGetClientRect(context->draw_hwnd, &client, NtUserGetDpiForWindow(context->draw_hwnd)))
+            macdrv_embed_present_opengl(context->context, context->draw_view,
+                                        (client.right - client.left) * (retina_on ? 2 : 1),
+                                        (client.bottom - client.top) * (retina_on ? 2 : 1));
+    }
     frame_dump(context);
     macdrv_flush_opengl_context(context->context);
     return TRUE;

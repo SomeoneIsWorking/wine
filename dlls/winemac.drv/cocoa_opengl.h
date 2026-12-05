@@ -28,6 +28,11 @@
     BOOL needsReattach;
 
     GLint backing_size[2];
+@public
+    /* embedded window: frames copied into IOSurfaces for Painted Wall, see macdrv_embed_present_opengl */
+    void* embed_surface[2];
+    GLuint embed_texture[2], embed_fbo[2];
+    int embed_width, embed_height, embed_index;
 }
 
 @property BOOL needsUpdate;

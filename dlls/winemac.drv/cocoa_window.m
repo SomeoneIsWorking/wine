@@ -35,6 +35,7 @@
 #include <sys/un.h>
 
 #import "cocoa_window.h"
+#include <IOSurface/IOSurface.h>
 
 #include "macdrv_cocoa.h"
 #import "cocoa_app.h"
@@ -3994,6 +3995,50 @@ macdrv_metal_view macdrv_view_create_metal_view(macdrv_view v, macdrv_metal_devi
     return (macdrv_metal_view)metalView;
 }
 
+static char embed_gl_layer_key;
+static void embed_dump_layers(CALayer *layer, int depth);
+
+/***********************************************************************
+ *              macdrv_view_embed_gl_frame
+ *
+ * Any thread.  Shows an IOSurface holding a GL view's newest frame in a layer
+ * over the view, for an embedded window (see macdrv_embed_present_opengl).
+ */
+void macdrv_view_embed_gl_frame(macdrv_view v, void *surface)
+{
+    NSView *view = (NSView*)v;
+
+    CFRetain(surface);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CALayer *layer = objc_getAssociatedObject(view, &embed_gl_layer_key);
+        BOOL created = FALSE;
+
+        if (!layer && view.layer)
+        {
+            layer = [CALayer layer];
+            layer.contentsGravity = kCAGravityResize;
+            layer.zPosition = 1;
+            [view.layer addSublayer:layer];
+            objc_setAssociatedObject(view, &embed_gl_layer_key, layer, OBJC_ASSOCIATION_RETAIN);
+            created = TRUE;
+        }
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        layer.frame = view.layer.bounds;
+        layer.contents = (id)surface;
+        [CATransaction commit];
+        if (created && getenv("WINEMAC_EMBED_DEBUG"))
+        {
+            /* the whole tree Painted Wall hosts, from its root, with the new layer in it */
+            CALayer *root = layer;
+            while (root.superlayer) root = root.superlayer;
+            fprintf(stderr, "wine-embed: GL frames now shown in a layer; hosted tree:\n");
+            embed_dump_layers(root, 0);
+        }
+        CFRelease(surface);
+    });
+}
+
 macdrv_metal_layer macdrv_view_get_metal_layer(macdrv_metal_view v)
 {
     WineMetalView* view = (WineMetalView*)v;
@@ -4741,6 +4786,12 @@ static void embed_dump_layers(CALayer *layer, int depth)
     {
         CGSize d = ((CAMetalLayer*)layer).drawableSize;
         extra = [NSString stringWithFormat:@" drawable %.0fx%.0f", d.width, d.height];
+    }
+    else if (layer.contents && CFGetTypeID((CFTypeRef)layer.contents) == IOSurfaceGetTypeID())
+    {
+        IOSurfaceRef surface = (IOSurfaceRef)layer.contents;
+        extra = [NSString stringWithFormat:@" contents IOSurface %zux%zu", IOSurfaceGetWidth(surface),
+                 IOSurfaceGetHeight(surface)];
     }
     fprintf(stderr, "wine-embed: %*s%s frame %.0f,%.0f %.0fx%.0f scale %.1f gravity %s%s\n", depth * 2, "",
             class_getName([layer class]), layer.frame.origin.x, layer.frame.origin.y, layer.frame.size.width,
