@@ -3134,6 +3134,39 @@ void wined3d_context_gl_destroy_bo(struct wined3d_context_gl *context_gl, struct
     bo->id = 0;
 }
 
+/* wined3d is a PE dll, so the host is only known at run time. */
+BOOL wined3d_host_is_macos(void)
+{
+    static LONG host = -1;
+    void (CDECL *get_host_version)(const char **sysname, const char **release);
+    const char *sysname = NULL, *release = NULL;
+
+    if (host < 0)
+    {
+        if ((get_host_version = (void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_host_version")))
+            get_host_version(&sysname, &release);
+        InterlockedExchange(&host, sysname && !strcmp(sysname, "Darwin"));
+    }
+    return host;
+}
+
+/* Called after drawing into a swapchain's front buffer.  Elsewhere that is
+ * GL_FRONT of the window and a glFlush() shows it.  macOS never shows what is
+ * drawn into GL_FRONT of a layer-backed GL view, and reads it back as black,
+ * only what a swap puts there.  So on macOS the front buffer is drawn into
+ * GL_BACK (see wined3d_texture_get_gl_buffer()) and swapped in here.  Without
+ * it a DirectDraw game, which presents only by drawing into the front buffer
+ * (Zuma Deluxe), stays black. */
+void wined3d_context_gl_front_buffer_drawn(struct wined3d_context_gl *context_gl)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+    if (wined3d_host_is_macos())
+        gl_info->gl_ops.wgl.p_wglSwapBuffers(context_gl->dc);
+    else
+        gl_info->gl_ops.gl.p_glFlush();
+}
+
 GLenum wined3d_context_gl_get_offscreen_gl_buffer(const struct wined3d_context_gl *context_gl)
 {
     return GL_COLOR_ATTACHMENT0;

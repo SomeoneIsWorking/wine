@@ -780,6 +780,8 @@ void wined3d_context_gl_free_so_statistics_query(struct wined3d_so_statistics_qu
 void wined3d_context_gl_free_timestamp_query(struct wined3d_timestamp_query *query);
 struct wined3d_context_gl *wined3d_context_gl_get_current(void);
 GLenum wined3d_context_gl_get_offscreen_gl_buffer(const struct wined3d_context_gl *context_gl);
+void wined3d_context_gl_front_buffer_drawn(struct wined3d_context_gl *context_gl);
+BOOL wined3d_host_is_macos(void);
 const unsigned int *wined3d_context_gl_get_tex_unit_mapping(const struct wined3d_context_gl *context_gl,
         const struct wined3d_shader_version *shader_version, unsigned int *base, unsigned int *count);
 HRESULT wined3d_context_gl_init(struct wined3d_context_gl *context_gl, struct wined3d_swapchain_gl *swapchain_gl);

@@ -49,6 +49,9 @@ GLenum wined3d_texture_get_gl_buffer(const struct wined3d_texture *texture)
 
     if (texture == swapchain->front_buffer)
     {
+        /* macOS never shows GL_FRONT; see wined3d_context_gl_front_buffer_drawn(). */
+        if (wined3d_host_is_macos())
+            return GL_BACK;
         TRACE("Returning GL_FRONT.\n");
         return GL_FRONT;
     }
@@ -308,7 +311,7 @@ static void ffp_blitter_clear_rendertargets(struct wined3d_device *device, unsig
     checkGLcall("clear");
 
     if (flags & WINED3DCLEAR_TARGET && target->swapchain && target->swapchain->front_buffer == target)
-        gl_info->gl_ops.gl.p_glFlush();
+        wined3d_context_gl_front_buffer_drawn(context_gl);
 
     context_release(context);
 }
@@ -885,7 +888,7 @@ static void texture2d_blt_fbo(struct wined3d_device *device, struct wined3d_cont
     checkGLcall("glBlitFramebuffer()");
 
     if (dst_location == WINED3D_LOCATION_DRAWABLE && dst_texture->swapchain->front_buffer == dst_texture)
-        gl_info->gl_ops.gl.p_glFlush();
+        wined3d_context_gl_front_buffer_drawn(context_gl);
 
     if (dst_texture != dst_save_texture)
     {
