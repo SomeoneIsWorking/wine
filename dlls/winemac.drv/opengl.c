@@ -2753,6 +2753,112 @@ static void *macdrv_get_proc_address(const char *name)
     return dlsym(opengl_handle, name);
 }
 
+/***********************************************************************
+ *              frame_dump
+ *
+ * Debug probe for games whose GL output can't be seen from outside (an
+ * embedded window shows through CALayerHost, so the host never holds the
+ * pixels).  With WINEMAC_FRAME_DUMP=<folder>, every WINEMAC_FRAME_DUMP_EVERY
+ * swaps (default 60) the back buffer about to be shown (the whole window)
+ * is read back, saved
+ * as <folder>/frame-<pid>-<swap>.ppm (frame-<pid>-latest.ppm is kept
+ * current too) and summarised on stderr: its size and how much of it isn't
+ * black.  Runs on the swapping thread with the game's context current, and
+ * puts back every piece of GL state it touches.
+ */
+static void frame_dump(struct macdrv_context *context)
+{
+    static const char *folder;
+    static int every, checked;
+    static unsigned int swaps;
+    static void (*p_bind_framebuffer)(GLenum, GLuint);
+    static void (*p_read_buffer)(GLenum);
+    static void (*p_pixel_storei)(GLenum, GLint);
+    static void (*p_bind_buffer)(GLenum, GLuint);
+    GLint viewport[4], read_fbo = 0, read_buffer = GL_BACK, pack_buffer = 0, alignment = 4, row_length = 0;
+    unsigned char *pixels, *row;
+    unsigned long long lit = 0, sum[3] = {0};
+    unsigned int swap, width, height, x, y;
+    char path[1024], latest[1024];
+    RECT client;
+    GLenum error;
+    FILE *file;
+
+    if (!checked)
+    {
+        const char *value = getenv("WINEMAC_FRAME_DUMP");
+        checked = 1;
+        if (value && *value) folder = value;
+        every = (value = getenv("WINEMAC_FRAME_DUMP_EVERY")) ? atoi(value) : 60;
+        if (every < 1) every = 60;
+        p_bind_framebuffer = dlsym(opengl_handle, "glBindFramebuffer");
+        p_read_buffer = dlsym(opengl_handle, "glReadBuffer");
+        p_pixel_storei = dlsym(opengl_handle, "glPixelStorei");
+        p_bind_buffer = dlsym(opengl_handle, "glBindBuffer");
+        if (folder) fprintf(stderr, "winemac frame-dump: on, every %d swaps into %s\n", every, folder);
+    }
+    if (!folder || !context || !p_bind_framebuffer || !p_read_buffer || !p_pixel_storei || !p_bind_buffer) return;
+    swap = ++swaps;
+    if (swap % every && swap != 1) return;
+
+    /* The whole window, not the viewport: a scaled fullscreen game draws
+     * past it. */
+    pglGetIntegerv(GL_VIEWPORT, viewport);
+    width = viewport[2];
+    height = viewport[3];
+    if (context->draw_hwnd && NtUserGetClientRect(context->draw_hwnd, &client, NtUserGetDpiForWindow(context->draw_hwnd)))
+    {
+        width = (client.right - client.left) * (retina_on ? 2 : 1);
+        height = (client.bottom - client.top) * (retina_on ? 2 : 1);
+    }
+    if (!width || !height || width > 16384 || height > 16384) return;
+    if (!(pixels = malloc((size_t)width * height * 4))) return;
+
+    while (funcs->p_glGetError() != GL_NO_ERROR) {}
+    pglGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
+    pglGetIntegerv(GL_READ_BUFFER, &read_buffer);
+    pglGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buffer);
+    pglGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+    pglGetIntegerv(GL_PACK_ROW_LENGTH, &row_length);
+    p_bind_framebuffer(GL_READ_FRAMEBUFFER, 0);
+    p_read_buffer(GL_BACK);
+    p_bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
+    p_pixel_storei(GL_PACK_ALIGNMENT, 1);
+    p_pixel_storei(GL_PACK_ROW_LENGTH, 0);
+    pglReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    error = funcs->p_glGetError();
+    p_pixel_storei(GL_PACK_ROW_LENGTH, row_length);
+    p_pixel_storei(GL_PACK_ALIGNMENT, alignment);
+    p_bind_buffer(GL_PIXEL_PACK_BUFFER, pack_buffer);
+    p_read_buffer(read_buffer);
+    p_bind_framebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+
+    for (y = 0; y < height; y++)
+        for (x = 0, row = pixels + (size_t)y * width * 4; x < width; x++, row += 4)
+        {
+            sum[0] += row[0]; sum[1] += row[1]; sum[2] += row[2];
+            if (row[0] > 8 || row[1] > 8 || row[2] > 8) lit++;
+        }
+
+    snprintf(path, sizeof(path), "%s/frame-%d-%06u.ppm", folder, getpid(), swap);
+    snprintf(latest, sizeof(latest), "%s/frame-%d-latest.ppm", folder, getpid());
+    if ((file = fopen(path, "wb")))
+    {
+        fprintf(file, "P6\n%u %u\n255\n", width, height);
+        for (y = height; y-- > 0;)
+            for (x = 0, row = pixels + (size_t)y * width * 4; x < width; x++, row += 4)
+                fwrite(row, 1, 3, file);
+        fclose(file);
+        unlink(latest);
+        symlink(path, latest);
+    }
+    fprintf(stderr, "winemac frame-dump: swap %u hwnd %p %ux%u lit %.1f%% mean %llu,%llu,%llu read_fbo %d gl_error 0x%x -> %s\n",
+            swap, context->draw_hwnd, width, height, 100.0 * lit / ((double)width * height),
+            sum[0] / ((unsigned long long)width * height), sum[1] / ((unsigned long long)width * height),
+            sum[2] / ((unsigned long long)width * height), read_fbo, error, file ? path : "(not written)");
+    free(pixels);
+}
+
 static BOOL macdrv_surface_swap(struct opengl_drawable *base)
 {
     struct macdrv_context *context = NtCurrentTeb()->glReserved2;
@@ -2760,6 +2866,7 @@ static BOOL macdrv_surface_swap(struct opengl_drawable *base)
     TRACE("%s context %p/%p/%p\n", debugstr_opengl_drawable(base), context, (context ? context->context : NULL),
           (context ? context->cglcontext : NULL));
 
+    frame_dump(context);
     macdrv_flush_opengl_context(context->context);
     return TRUE;
 }
