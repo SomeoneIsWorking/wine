@@ -744,6 +744,74 @@ static CGDisplayModeRef find_best_display_mode(DEVMODEW *devmode, CFArrayRef dis
  *              ChangeDisplaySettings  (MACDRV.@)
  *
  */
+/* Drawn inside Painted Wall's window: one virtual display the size Painted Wall sends, and display modes that
+ * only change what Wine reports (the real displays are never touched), as in a Gamescope session. */
+static int embed_mode_w, embed_mode_h;
+
+static BOOL embed_display_size(int *width, int *height)
+{
+    if (!macdrv_embed_active() || !macdrv_embed_get_screen(width, height)) return FALSE;
+    if (embed_mode_w > 0 && embed_mode_h > 0)
+    {
+        *width = embed_mode_w;
+        *height = embed_mode_h;
+    }
+    return TRUE;
+}
+
+static void embed_devmode(DEVMODEW *mode, int width, int height)
+{
+    memset(mode, 0, sizeof(*mode));
+    mode->dmSize = sizeof(*mode);
+    mode->dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_DISPLAYFLAGS |
+                     DM_DISPLAYORIENTATION | DM_DISPLAYFIXEDOUTPUT;
+    mode->dmBitsPerPel = 32;
+    mode->dmPelsWidth = width;
+    mode->dmPelsHeight = height;
+    mode->dmDisplayFrequency = 60;
+}
+
+static UINT embed_update_display_devices(const struct gdi_device_manager *device_manager, void *param,
+                                         int width, int height)
+{
+    static const int sizes[][2] = { {640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 800},
+                                    {1280, 1024}, {1366, 768}, {1600, 900}, {1920, 1080}, {1920, 1200},
+                                    {2560, 1440}, {3840, 2160} };
+    struct macdrv_gpu *gpus;
+    INT gpu_count, count = 0, screen_w, screen_h;
+    DEVMODEW current, modes[ARRAY_SIZE(sizes) + 1];
+    struct gdi_monitor monitor = { .rc_monitor = { 0, 0, width, height }, .rc_work = { 0, 0, width, height } };
+    struct pci_id pci_id = { 0 };
+    unsigned int i;
+
+    macdrv_embed_get_screen(&screen_w, &screen_h);
+    if (!macdrv_get_gpus(&gpus, &gpu_count) && gpu_count)
+    {
+        pci_id.vendor = gpus[0].vendor_id;
+        pci_id.device = gpus[0].device_id;
+        pci_id.subsystem = gpus[0].subsys_id;
+        pci_id.revision = gpus[0].revision_id;
+        device_manager->add_gpu(gpus[0].name, &pci_id, NULL, param);
+        macdrv_free_gpus(gpus);
+    }
+    else
+        device_manager->add_gpu("Painted Wall", &pci_id, NULL, param);
+
+    device_manager->add_source("0000", DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE,
+                               NtUserGetSystemDpiForProcess(NULL), param);
+    device_manager->add_monitor(&monitor, param);
+
+    for (i = 0; i < ARRAY_SIZE(sizes); i++)
+        if (sizes[i][0] <= screen_w && sizes[i][1] <= screen_h)
+            embed_devmode(&modes[count++], sizes[i][0], sizes[i][1]);
+    embed_devmode(&modes[count++], screen_w, screen_h);
+    embed_devmode(&current, width, height);
+    current.dmFields |= DM_POSITION;
+    device_manager->add_modes(&current, count, modes, param);
+    TRACE("embedded display %dx%d, screen %dx%d\n", width, height, screen_w, screen_h);
+    return STATUS_SUCCESS;
+}
+
 LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWND hwnd, DWORD flags, LPVOID lpvoid)
 {
     LONG ret = DISP_CHANGE_SUCCESSFUL;
@@ -754,6 +822,22 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
     CGDisplayModeRef best_display_mode;
 
     TRACE("%p %s %p 0x%08x %p\n", displays, debugstr_w(primary_name), hwnd, flags, lpvoid);
+
+    if (macdrv_embed_active())
+    {
+        int w, h;
+
+        if (!embed_display_size(&w, &h)) return DISP_CHANGE_FAILED;
+        for (mode = displays; mode->dmSize; mode = NEXT_DEVMODEW(mode))
+        {
+            if (wcsicmp(primary_name, mode->dmDeviceName)) continue;
+            embed_mode_w = (mode->dmFields & DM_PELSWIDTH) ? mode->dmPelsWidth : 0;
+            embed_mode_h = (mode->dmFields & DM_PELSHEIGHT) ? mode->dmPelsHeight : 0;
+            TRACE("embedded mode %dx%d\n", embed_mode_w, embed_mode_h);
+        }
+        macdrv_reset_device_metrics();
+        return DISP_CHANGE_SUCCESSFUL;
+    }
 
     init_original_display_mode();
 
@@ -1038,9 +1122,18 @@ void macdrv_displays_changed(const macdrv_event *event)
        ignore it.  A synthesized display change event due to activation
        will only get delivered to the activated process.  So, it needs to
        process it (by sending it to the desktop window). */
+    DWORD desktop_pid;
+
     if (event->displays_changed.activating ||
-        NtUserGetWindowThread(hwnd, NULL) == GetCurrentThreadId())
+        NtUserGetWindowThread(hwnd, &desktop_pid) == GetCurrentThreadId())
+    {
         NtUserCallNoParam(NtUserCallNoParam_DisplayModeChanged);
+        /* Painted Wall resized the screen: tell the game's windows, as Windows does when the resolution
+           changes (Wine itself only tells the desktop window, and Unity waits for this to resize) */
+        if (macdrv_embed_active() && desktop_pid != GetCurrentProcessId())
+            NtUserPostMessage(HWND_BROADCAST, WM_DISPLAYCHANGE, 32,
+                              MAKELPARAM(NtUserGetSystemMetrics(SM_CXSCREEN), NtUserGetSystemMetrics(SM_CYSCREEN)));
+    }
 }
 
 UINT macdrv_UpdateDisplayDevices(const struct gdi_device_manager *device_manager, void *param)
@@ -1048,8 +1141,11 @@ UINT macdrv_UpdateDisplayDevices(const struct gdi_device_manager *device_manager
     struct macdrv_adapter *adapters, *adapter;
     struct macdrv_monitor *monitors, *monitor;
     struct macdrv_gpu *gpus, *gpu;
-    INT gpu_count, adapter_count, monitor_count, mode_count;
+    INT gpu_count, adapter_count, monitor_count, mode_count, embed_w, embed_h;
     DEVMODEW *modes;
+
+    if (embed_display_size(&embed_w, &embed_h))
+        return embed_update_display_devices(device_manager, param, embed_w, embed_h);
 
     /* Initialize GPUs */
     if (macdrv_get_gpus(&gpus, &gpu_count))

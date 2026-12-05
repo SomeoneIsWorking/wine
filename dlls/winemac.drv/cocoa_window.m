@@ -25,6 +25,14 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
+#include <objc/runtime.h>
+#include <pthread.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 #import "cocoa_window.h"
 
@@ -32,6 +40,18 @@
 #import "cocoa_app.h"
 #import "cocoa_event.h"
 #import "cocoa_opengl.h"
+
+static char embed_layer_key;
+
+@interface WineWindow (Embed)
+    - (void) embedReport:(BOOL)raised;
+    - (void) embedGone;
+@end
+
+@interface WineWindow (EmbedTest)
+    - (void) embedTestApply;
+    - (void) embedTestMetalView:(NSView*)view;
+@end
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
@@ -695,6 +715,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         _metalView = view;
 
         [(WineWindow*)self.window windowDidDrawContent];
+        [(WineWindow*)self.window embedTestMetalView:view];
 
         return _metalView;
     }
@@ -1845,6 +1866,9 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
             if (![self isExcludedFromWindowsMenu])
                 [NSApp addWindowsItem:self title:[self title] filename:NO];
+
+            [self embedTestApply];
+            [self embedReport:!prev && !next];
         }
     }
 
@@ -1853,6 +1877,8 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         WineApplicationController* controller = [WineApplicationController sharedController];
         BOOL wasVisible = [self isVisible];
         BOOL wasOnActiveSpace = [self isOnActiveSpace];
+
+        [self embedGone];
 
         [self endWindowDragging];
         [controller windowWillOrderOut:self];
@@ -2024,6 +2050,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
                 }
             }
         }
+        [self embedReport:NO];
     }
 
     - (NSRect) wine_fractionalFrame
@@ -2434,8 +2461,22 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
     /*
      * ---------- NSWindow method overrides ----------
      */
+    /* Embedded in Painted Wall (PAINTEDWALL_EMBED_SOCKET): the window stays a transparent normal-level window
+       behind everything, which clicks pass through and which never becomes key; focus and input
+       come over the socket. Fullscreen and topmost windows would otherwise get a raised level. */
+    - (void) setLevel:(NSWindowLevel)level
+    {
+        [super setLevel:macdrv_embed_active() ? NSNormalWindowLevel : level];
+    }
+
+    - (void) setIgnoresMouseEvents:(BOOL)ignore
+    {
+        [super setIgnoresMouseEvents:macdrv_embed_active() ? YES : ignore];
+    }
+
     - (BOOL) canBecomeKeyWindow
     {
+        if (macdrv_embed_active()) return NO;
         if (causing_becomeKeyWindow == self) return YES;
         if (self.disabled || self.noForeground) return NO;
         if ([self isKeyWindow]) return YES;
@@ -2447,6 +2488,7 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
 
     - (BOOL) canBecomeMainWindow
     {
+        if (macdrv_embed_active()) return NO;
         return [self canBecomeKeyWindow];
     }
 
@@ -3466,6 +3508,7 @@ void macdrv_set_cocoa_window_title(macdrv_window w, const unsigned short* title,
         [window setTitle:titleString];
         if ([window isOrderedIn] && ![window isExcludedFromWindowsMenu])
             [NSApp changeWindowsItem:window title:titleString filename:NO];
+        [window embedReport:NO];
     });
 }
 }
@@ -3957,7 +4000,8 @@ macdrv_metal_layer macdrv_view_get_metal_layer(macdrv_metal_view v)
     __block CAMetalLayer* layer;
 
     OnMainThread(^{
-        layer = (CAMetalLayer*)view.layer;
+        layer = objc_getAssociatedObject(view, &embed_layer_key);
+        if (!layer) layer = (CAMetalLayer*)view.layer;
     });
 
     return (macdrv_metal_layer)layer;
@@ -4094,4 +4138,678 @@ void macdrv_clear_ime_text(void)
         if (window)
             [[window contentView] clearMarkedText];
     });
+}
+
+
+/* Embedding experiments for Painted Wall (docs/plans/mac-wine-embed.md in Painted Wall). Off unless set:
+ *   WINEMAC_EMBED_TEST=A  window stays ordered in, transparent, at the back; its own layer
+ *                         context id is printed for a CALayerHost
+ *   WINEMAC_EMBED_TEST=B  the content view's layer moves into a new CAContext; window ordered out
+ *   WINEMAC_EMBED_TEST=hello-only  with PAINTEDWALL_EMBED_SOCKET: say hello, then behave as if not
+ *                         embedded (for Painted Wall's fallback)
+ *   WINEMAC_EMBED_STATS=1 every second, Metal drawables presented, shown, and present-to-glass
+ *                         p50/p95 (CAMetalLayer only, e.g. DXMT)
+ * Output goes to stderr as "wine-embed: ...". */
+@interface CAContext : NSObject
++ (instancetype) remoteContextWithOptions:(NSDictionary*)options;
+@property (readonly) uint32_t contextId;
+@property (retain) CALayer *layer;
+@end
+
+static const char *embed_test_mode(void)
+{
+    static const char *mode;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mode = getenv("WINEMAC_EMBED_TEST"); });
+    return mode;
+}
+
+static char embed_context_key;
+
+@implementation WineWindow (EmbedTest)
+
+    - (void) embedTestApply
+    {
+        const char *mode = embed_test_mode();
+        CAContext *context;
+
+        if (!mode) return;
+        if (!strcmp(mode, "A"))
+        {
+            [self setAlphaValue:0];
+            [self orderBack:nil];
+            context = [self performSelector:@selector(_windowLayerContext)];
+        }
+        else if (!strcmp(mode, "B"))
+        {
+            if (!(context = objc_getAssociatedObject(self, &embed_context_key)))
+            {
+                CALayer *layer = [[self contentView] layer];
+                [layer retain];
+                [layer removeFromSuperlayer];
+                context = [CAContext remoteContextWithOptions:@{}];
+                context.layer = layer;
+                [layer release];
+                objc_setAssociatedObject(self, &embed_context_key, context, OBJC_ASSOCIATION_RETAIN);
+            }
+            [self orderOut:nil];
+        }
+        else if (!strcmp(mode, "BM"))
+        {
+            /* the Metal layer moves when the Metal view is made (embedTestMetalLayer:) */
+            if (objc_getAssociatedObject(self, &embed_context_key)) [self orderOut:nil];
+            return;
+        }
+        else return;
+        fprintf(stderr, "wine-embed: mode %s hwnd %p context %u size %.0fx%.0f\n", mode, self.hwnd,
+                context ? context.contextId : 0, self.frame.size.width, self.frame.size.height);
+    }
+
+    /* WINEMAC_EMBED_TEST=BM: (B) for a Metal view (DXMT, MoltenVK): the view gets a second
+       CAMetalLayer that lives only in a new CAContext, macdrv_view_get_metal_layer hands that one
+       to the renderer, and the window is ordered out. */
+    - (void) embedTestMetalView:(NSView*)view
+    {
+        const char *mode = embed_test_mode();
+        CAMetalLayer *layer, *backing = (CAMetalLayer*)view.layer;
+        CAContext *context;
+
+        if (!mode || strcmp(mode, "BM")) return;
+        layer = [CAMetalLayer layer];
+        layer.device = backing.device;
+        layer.framebufferOnly = backing.framebufferOnly;
+        layer.contentsScale = backing.contentsScale;
+        layer.frame = backing.bounds;
+        context = [CAContext remoteContextWithOptions:@{}];
+        context.layer = layer;
+        objc_setAssociatedObject(view, &embed_layer_key, layer, OBJC_ASSOCIATION_RETAIN);
+        objc_setAssociatedObject(self, &embed_context_key, context, OBJC_ASSOCIATION_RETAIN);
+        [self orderOut:nil];
+        fprintf(stderr, "wine-embed: mode BM hwnd %p context %u layer %.0fx%.0f\n", self.hwnd,
+                context.contextId, layer.bounds.size.width, layer.bounds.size.height);
+    }
+
+@end
+
+static double embed_lag[4096];
+static int embed_presented, embed_shown, embed_nlag;
+static double embed_last_report;
+static pthread_mutex_t embed_lock = PTHREAD_MUTEX_INITIALIZER;
+static char embed_time_key;
+static IMP embed_orig_next, embed_orig_present, embed_orig_present_at, embed_orig_present_after;
+
+static int embed_cmp(const void *a, const void *b)
+{
+    double x = *(const double*)a, y = *(const double*)b;
+    return (x > y) - (x < y);
+}
+
+static void embed_mark_present(id drawable)
+{
+    objc_setAssociatedObject(drawable, &embed_time_key, @(CACurrentMediaTime()), OBJC_ASSOCIATION_RETAIN);
+    pthread_mutex_lock(&embed_lock);
+    embed_presented++;
+    pthread_mutex_unlock(&embed_lock);
+}
+
+static void embed_present(id self, SEL sel) { embed_mark_present(self); ((void (*)(id, SEL))embed_orig_present)(self, sel); }
+static void embed_present_at(id self, SEL sel, CFTimeInterval t) { embed_mark_present(self); ((void (*)(id, SEL, CFTimeInterval))embed_orig_present_at)(self, sel, t); }
+static void embed_present_after(id self, SEL sel, CFTimeInterval t) { embed_mark_present(self); ((void (*)(id, SEL, CFTimeInterval))embed_orig_present_after)(self, sel, t); }
+
+static id embed_next_drawable(id self, SEL sel)
+{
+    static dispatch_once_t once;
+    id<CAMetalDrawable> drawable = ((id (*)(id, SEL))embed_orig_next)(self, sel);
+
+    if (!drawable) return drawable;
+    dispatch_once(&once, ^{
+        Class c = [drawable class];
+        Method m;
+        if ((m = class_getInstanceMethod(c, @selector(present)))) embed_orig_present = method_setImplementation(m, (IMP)embed_present);
+        if ((m = class_getInstanceMethod(c, @selector(presentAtTime:)))) embed_orig_present_at = method_setImplementation(m, (IMP)embed_present_at);
+        if ((m = class_getInstanceMethod(c, @selector(presentAfterMinimumDuration:)))) embed_orig_present_after = method_setImplementation(m, (IMP)embed_present_after);
+        fprintf(stderr, "wine-embed: timing %s drawables\n", class_getName(c));
+    });
+    [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+        NSNumber *t = objc_getAssociatedObject(d, &embed_time_key);
+        double now = CACurrentMediaTime();
+        pthread_mutex_lock(&embed_lock);
+        if (d.presentedTime > 0)
+        {
+            embed_shown++;
+            if (t && embed_nlag < 4096) embed_lag[embed_nlag++] = (d.presentedTime - t.doubleValue) * 1000;
+        }
+        if (now - embed_last_report >= 1)
+        {
+            double p50 = NAN, p95 = NAN;
+            if (embed_nlag)
+            {
+                qsort(embed_lag, embed_nlag, sizeof(double), embed_cmp);
+                p50 = embed_lag[(embed_nlag - 1) / 2];
+                p95 = embed_lag[(int)((embed_nlag - 1) * 0.95)];
+            }
+            if (embed_last_report)
+                fprintf(stderr, "wine-embed: presented %d shown %d present-to-glass p50/p95 %.1f/%.1f ms\n",
+                        embed_presented, embed_shown, p50, p95);
+            embed_presented = embed_shown = embed_nlag = 0;
+            embed_last_report = now;
+        }
+        pthread_mutex_unlock(&embed_lock);
+    }];
+    return drawable;
+}
+
+__attribute__((constructor)) static void embed_stats_init(void)
+{
+    Method m;
+
+    if (!getenv("WINEMAC_EMBED_STATS")) return;
+    if ((m = class_getInstanceMethod([CAMetalLayer class], @selector(nextDrawable))))
+        embed_orig_next = method_setImplementation(m, (IMP)embed_next_drawable);
+}
+
+
+/***********************************************************************
+ * Drawing inside Painted Wall's window (Painted Wall docs/plans/mac-wine-embed.md)
+ *
+ * With PAINTEDWALL_EMBED_SOCKET set, this process connects to Painted Wall's Unix socket at its first window.
+ * Each shown top-level window stays ordered in but transparent, at the back and ignoring the
+ * mouse, and its own layer context id goes to Painted Wall, which shows it with a CALayerHost. Painted Wall
+ * sends the screen size Wine reports, focus, keys and mouse; the window frames, cursor state and
+ * windows going away come back. Messages are JSON objects, one per line.
+ */
+@interface WineApplicationController (Embed)
+    - (void) sendDisplaysChanged:(BOOL)activating;
+@end
+
+static int embed_fd = -1;
+static dispatch_source_t embed_source;
+static NSMutableData *embed_inbuf;
+static NSMutableDictionary *embed_sent;       /* hwnd -> last window message sent */
+static NSMutableDictionary *embed_z;          /* hwnd -> z order */
+static long embed_next_z;
+static void *embed_focus_hwnd;
+static BOOL embed_has_focus;
+static int embed_buttons;
+static CGPoint embed_cursor;                  /* last pointer position from Painted Wall, Wine coords */
+static int embed_screen_w, embed_screen_h;
+static double embed_screen_scale;
+static pthread_mutex_t embed_screen_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void embed_hello_only(const char *path);
+
+int macdrv_embed_active(void)
+{
+    static int active = -1;
+    if (active < 0)
+    {
+        const char *path = getenv("PAINTEDWALL_EMBED_SOCKET");
+        const char *test = embed_test_mode();
+        active = path && *path;
+        /* WINEMAC_EMBED_TEST=hello-only: say hello and nothing else, with every window left as a
+           normal one, so Painted Wall's fallback to the raised window can be tested */
+        if (active && test && !strcmp(test, "hello-only"))
+        {
+            active = 0;
+            embed_hello_only(path);
+        }
+        if (getenv("WINEMAC_EMBED_DEBUG"))
+            fprintf(stderr, "wine-embed: pid %d embedding %s\n", (int)getpid(), active ? "on" : "off");
+    }
+    return active;
+}
+
+static void embed_hello_only(const char *path)
+{
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    char hello[64];
+    int fd, len;
+
+    if (strlen(path) >= sizeof(addr.sun_path)) return;
+    strcpy(addr.sun_path, path);
+    if ((fd = socket(AF_UNIX, SOCK_STREAM, 0)) < 0) return;
+    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0)
+    {
+        close(fd);
+        return;
+    }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    fcntl(fd, F_SETNOSIGPIPE, 1);
+    len = snprintf(hello, sizeof(hello), "{\"hello\":1,\"pid\":%d}\n", (int)getpid());
+    if (write(fd, hello, len) != len) close(fd);  /* otherwise kept open, never read, until exit */
+}
+
+static BOOL embed_connect(void);
+static BOOL embed_connect_locked(void);
+static void embed_handle_message(NSDictionary *msg);
+
+/* Any thread. The first display query in a process connects and waits up to 2 s for Painted Wall's
+   "screen", so a game sees the embedded display from its first look at the screen. */
+int macdrv_embed_get_screen(int *width, int *height)
+{
+    int ret;
+
+    if (!macdrv_embed_active()) return 0;
+    embed_connect();
+    pthread_mutex_lock(&embed_screen_lock);
+    ret = embed_screen_w > 0 && embed_screen_h > 0;
+    if (ret) { *width = embed_screen_w; *height = embed_screen_h; }
+    pthread_mutex_unlock(&embed_screen_lock);
+    return ret;
+}
+
+int macdrv_embed_get_cursor(CGPoint *pos)
+{
+    if (!macdrv_embed_active()) return FALSE;
+    *pos = embed_cursor;
+    return TRUE;
+}
+
+int macdrv_embed_set_cursor(CGPoint pos)
+{
+    if (!macdrv_embed_active()) return FALSE;
+    embed_cursor = pos;
+    return TRUE;
+}
+
+static void embed_send(NSDictionary *message)
+{
+    NSData *data;
+    const char *bytes;
+    size_t len, off = 0;
+
+    if (embed_fd < 0) return;
+    if (!(data = [NSJSONSerialization dataWithJSONObject:message options:0 error:NULL])) return;
+    bytes = data.bytes;
+    len = data.length;
+    while (off < len)
+    {
+        ssize_t n = write(embed_fd, bytes + off, len - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return;
+        off += n;
+    }
+    while (write(embed_fd, "\n", 1) < 0 && errno == EINTR);
+}
+
+static WineWindow *embed_window_for_hwnd(void *hwnd)
+{
+    for (NSWindow *window in [NSApp windows])
+        if ([window isKindOfClass:[WineWindow class]] && ((WineWindow*)window).hwnd == hwnd)
+            return (WineWindow*)window;
+    return nil;
+}
+
+/* the window that gets keys: the one Painted Wall last pointed at, else the highest normal one shown */
+static WineWindow *embed_key_window(void)
+{
+    WineWindow *best = nil;
+    long best_z = -1;
+
+    if (embed_focus_hwnd)
+    {
+        WineWindow *window = embed_window_for_hwnd(embed_focus_hwnd);
+        if (window && [window isVisible]) return window;
+    }
+    for (NSNumber *key in embed_z)
+    {
+        WineWindow *window = embed_window_for_hwnd((void*)(uintptr_t)key.unsignedLongLongValue);
+        if (window && [window isVisible] && [embed_z[key] longValue] > best_z)
+        {
+            best = window;
+            best_z = [embed_z[key] longValue];
+        }
+    }
+    return best;
+}
+
+static NSRect embed_wine_content_rect(WineWindow *window)
+{
+    NSRect frame = [window contentRectForFrameRect:window.frame];
+    [[WineApplicationController sharedController] flipRect:&frame];
+    return NSRectFromCGRect(cgrect_win_from_mac(NSRectToCGRect(frame)));
+}
+
+static void embed_post_focus(BOOL focus)
+{
+    WineWindow *window = embed_key_window();
+    macdrv_event *event;
+
+    if (!window) return;
+    if (focus)
+        [[WineApplicationController sharedController] windowGotFocus:window];
+    else
+    {
+        event = macdrv_create_event(WINDOW_LOST_FOCUS, window);
+        [window.queue postEvent:event];
+        macdrv_release_event(event);
+    }
+}
+
+static unsigned long embed_now_ms(void)
+{
+    return [[WineApplicationController sharedController] ticksForEventTime:[[NSProcessInfo processInfo] systemUptime]];
+}
+
+static void embed_handle_message(NSDictionary *msg)
+{
+    WineApplicationController *controller = [WineApplicationController sharedController];
+    NSDictionary *d;
+    macdrv_event *event;
+    WineWindow *window;
+
+    if ([(d = msg[@"screen"]) isKindOfClass:[NSDictionary class]])
+    {
+        pthread_mutex_lock(&embed_screen_lock);
+        embed_screen_w = [d[@"width"] intValue];
+        embed_screen_h = [d[@"height"] intValue];
+        embed_screen_scale = [d[@"scale"] doubleValue];
+        pthread_mutex_unlock(&embed_screen_lock);
+        [controller sendDisplaysChanged:TRUE];
+    }
+    else if (msg[@"focus"])
+    {
+        embed_has_focus = [msg[@"focus"] boolValue];
+        embed_post_focus(embed_has_focus);
+    }
+    else if ([(d = msg[@"key"]) isKindOfClass:[NSDictionary class]])
+    {
+        BOOL down = [d[@"down"] boolValue];
+        uint16_t keycode = [d[@"keycode"] unsignedShortValue];
+
+        if (!(window = embed_key_window())) return;
+        event = macdrv_create_event(down ? KEY_PRESS : KEY_RELEASE, window);
+        event->key.keycode = keycode;
+        event->key.modifiers = [d[@"modifiers"] unsignedLongLongValue];
+        event->key.time_ms = embed_now_ms();
+        [window.queue postEvent:event];
+        macdrv_release_event(event);
+        [controller noteKey:keycode pressed:down];
+    }
+    else if ([(d = msg[@"mouse"]) isKindOfClass:[NSDictionary class]])
+    {
+        NSRect content;
+        CGPoint pt;
+        int buttons = [d[@"buttons"] intValue], b;
+
+        if (!(window = embed_window_for_hwnd((void*)(uintptr_t)[d[@"window"] unsignedLongLongValue]))) return;
+        content = embed_wine_content_rect(window);
+        pt = CGPointMake(floor(NSMinX(content) + [d[@"x"] doubleValue]), floor(NSMinY(content) + [d[@"y"] doubleValue]));
+        if (!CGPointEqualToPoint(pt, embed_cursor))
+        {
+            embed_cursor = pt;
+            event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, window);
+            event->mouse_moved.x = pt.x;
+            event->mouse_moved.y = pt.y;
+            event->mouse_moved.drag = buttons != 0;
+            event->mouse_moved.time_ms = embed_now_ms();
+            [window.queue postEvent:event];
+            macdrv_release_event(event);
+        }
+        for (b = 0; b < 3; b++)
+        {
+            /* Painted Wall: left 1, right 2, middle 4; Cocoa button numbers 0, 1, 2 */
+            if (((buttons ^ embed_buttons) >> b) & 1)
+            {
+                event = macdrv_create_event(MOUSE_BUTTON, window);
+                event->mouse_button.button = b;
+                event->mouse_button.pressed = (buttons >> b) & 1;
+                event->mouse_button.x = pt.x;
+                event->mouse_button.y = pt.y;
+                event->mouse_button.time_ms = embed_now_ms();
+                [window.queue postEvent:event];
+                macdrv_release_event(event);
+            }
+        }
+        embed_buttons = buttons;
+        if (buttons && !embed_has_focus) embed_post_focus(TRUE), embed_has_focus = TRUE;
+        if (buttons) embed_focus_hwnd = window.hwnd;
+    }
+    else if ([(d = msg[@"scroll"]) isKindOfClass:[NSDictionary class]])
+    {
+        BOOL precise = [d[@"precise"] boolValue];
+        double x = [d[@"dx"] doubleValue], y = [d[@"dy"] doubleValue];
+
+        if (!(window = embed_window_for_hwnd((void*)(uintptr_t)[d[@"window"] unsignedLongLongValue]))) return;
+        /* as -[WineApplicationController handleScrollWheel:]: lines are 10 pixels, Win32 wants
+           about 6 times the pixel value, x is mirrored, and a wheel click is at least WHEEL_DELTA */
+        if (!precise) { x *= 10; y *= 10; }
+        x = -x * 6;
+        y = y * 6;
+        if (!precise)
+        {
+            if (x > 0 && x < 120) x = 120; else if (x < 0 && x > -120) x = -120;
+            if (y > 0 && y < 120) y = 120; else if (y < 0 && y > -120) y = -120;
+        }
+        event = macdrv_create_event(MOUSE_SCROLL, window);
+        event->mouse_scroll.x_scroll = x;
+        event->mouse_scroll.y_scroll = y;
+        event->mouse_scroll.x = embed_cursor.x;
+        event->mouse_scroll.y = embed_cursor.y;
+        event->mouse_scroll.time_ms = embed_now_ms();
+        [window.queue postEvent:event];
+        macdrv_release_event(event);
+    }
+    else if ([(d = msg[@"relative"]) isKindOfClass:[NSDictionary class]])
+    {
+        if (!(window = embed_key_window())) return;
+        event = macdrv_create_event(MOUSE_MOVED_RELATIVE, window);
+        event->mouse_moved.x = [d[@"dx"] intValue];
+        event->mouse_moved.y = [d[@"dy"] intValue];
+        event->mouse_moved.drag = embed_buttons != 0;
+        event->mouse_moved.time_ms = embed_now_ms();
+        [window.queue postEvent:event];
+        macdrv_release_event(event);
+    }
+}
+
+static void embed_read(void)
+{
+    char buf[4096];
+    ssize_t n = read(embed_fd, buf, sizeof(buf));
+    const char *bytes;
+    NSUInteger start = 0, i;
+
+    if (n <= 0)
+    {
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) return;
+        dispatch_source_cancel(embed_source);
+        return;
+    }
+    [embed_inbuf appendBytes:buf length:n];
+    bytes = embed_inbuf.bytes;
+    for (i = 0; i < embed_inbuf.length; i++)
+    {
+        if (bytes[i] != '\n') continue;
+        if (i > start)
+        {
+            NSData *line = [NSData dataWithBytes:bytes + start length:i - start];
+            id msg = [NSJSONSerialization JSONObjectWithData:line options:0 error:NULL];
+            if ([msg isKindOfClass:[NSDictionary class]]) embed_handle_message(msg);
+        }
+        start = i + 1;
+    }
+    [embed_inbuf replaceBytesInRange:NSMakeRange(0, start) withBytes:NULL length:0];
+}
+
+/* before the read source exists: read lines one byte at a time until "screen" arrives or 2 s
+   pass; anything else read on the way is handled on the main queue in order */
+static void embed_wait_screen(void)
+{
+    char line[4096];
+    size_t len = 0;
+    double deadline = CFAbsoluteTimeGetCurrent() + 2.0;
+
+    for (;;)
+    {
+        struct timeval tv;
+        fd_set set;
+        double left = deadline - CFAbsoluteTimeGetCurrent();
+        char c;
+        ssize_t n;
+
+        if (left <= 0) break;
+        tv.tv_sec = (time_t)left;
+        tv.tv_usec = (suseconds_t)((left - tv.tv_sec) * 1e6);
+        FD_ZERO(&set);
+        FD_SET(embed_fd, &set);
+        if (select(embed_fd + 1, &set, NULL, NULL, &tv) <= 0) break;
+        if ((n = read(embed_fd, &c, 1)) <= 0)
+        {
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (c != '\n')
+        {
+            if (len < sizeof(line)) line[len++] = c;
+            continue;
+        }
+        {
+            NSData *data = [NSData dataWithBytes:line length:len];
+            id msg = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+            NSDictionary *d;
+            len = 0;
+            if (![msg isKindOfClass:[NSDictionary class]]) continue;
+            if ([(d = msg[@"screen"]) isKindOfClass:[NSDictionary class]])
+            {
+                pthread_mutex_lock(&embed_screen_lock);
+                embed_screen_w = [d[@"width"] intValue];
+                embed_screen_h = [d[@"height"] intValue];
+                embed_screen_scale = [d[@"scale"] doubleValue];
+                pthread_mutex_unlock(&embed_screen_lock);
+                break;
+            }
+            [msg retain];
+            dispatch_async(dispatch_get_main_queue(), ^{ embed_handle_message(msg); [msg release]; });
+        }
+    }
+}
+
+/* any thread: at the first display query or the first window shown, whichever comes first */
+static BOOL embed_connect(void)
+{
+    static pthread_mutex_t connect_lock = PTHREAD_MUTEX_INITIALIZER;
+    BOOL ret;
+
+    if (embed_source) return embed_fd >= 0;  /* set once connecting has finished, or failed */
+    pthread_mutex_lock(&connect_lock);
+    @autoreleasepool { ret = embed_connect_locked(); }
+    pthread_mutex_unlock(&connect_lock);
+    return ret;
+}
+
+static BOOL embed_connect_locked(void)
+{
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    const char *path;
+
+    if (embed_fd >= 0) return TRUE;
+    if (!macdrv_embed_active() || embed_source) return FALSE;  /* connected once and lost it */
+    path = getenv("PAINTEDWALL_EMBED_SOCKET");
+    if (strlen(path) >= sizeof(addr.sun_path)) return FALSE;
+    strcpy(addr.sun_path, path);
+    if ((embed_fd = socket(AF_UNIX, SOCK_STREAM, 0)) < 0) return FALSE;
+    if (connect(embed_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0)
+    {
+        fprintf(stderr, "wine-embed: can't connect to %s: %s\n", path, strerror(errno));
+        close(embed_fd);
+        embed_fd = -1;
+        embed_source = (dispatch_source_t)(void*)1;  /* don't retry */
+        return FALSE;
+    }
+    fcntl(embed_fd, F_SETFD, FD_CLOEXEC);
+    fcntl(embed_fd, F_SETNOSIGPIPE, 1);
+    embed_inbuf = [[NSMutableData alloc] init];
+    embed_sent = [[NSMutableDictionary alloc] init];
+    embed_z = [[NSMutableDictionary alloc] init];
+    embed_send(@{ @"hello": @1, @"pid": @(getpid()) });
+    embed_wait_screen();
+    if (getenv("WINEMAC_EMBED_DEBUG"))
+        fprintf(stderr, "wine-embed: pid %d connected, screen %dx%d\n", (int)getpid(), embed_screen_w, embed_screen_h);
+    embed_source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, embed_fd, 0, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(embed_source, ^{ embed_read(); });
+    dispatch_source_set_cancel_handler(embed_source, ^{ close(embed_fd); embed_fd = -1; });
+    dispatch_resume(embed_source);
+    return TRUE;
+}
+
+/* WINEMAC_EMBED_DEBUG: the window's layers two seconds after each report */
+static void embed_dump_layers(CALayer *layer, int depth)
+{
+    NSString *extra = @"";
+    if ([layer isKindOfClass:[CAMetalLayer class]])
+    {
+        CGSize d = ((CAMetalLayer*)layer).drawableSize;
+        extra = [NSString stringWithFormat:@" drawable %.0fx%.0f", d.width, d.height];
+    }
+    fprintf(stderr, "wine-embed: %*s%s frame %.0f,%.0f %.0fx%.0f scale %.1f gravity %s%s\n", depth * 2, "",
+            class_getName([layer class]), layer.frame.origin.x, layer.frame.origin.y, layer.frame.size.width,
+            layer.frame.size.height, layer.contentsScale, [layer.contentsGravity UTF8String], [extra UTF8String]);
+    for (CALayer *sub in layer.sublayers) embed_dump_layers(sub, depth + 1);
+}
+
+@implementation WineWindow (Embed)
+
+    /* after the window is ordered in or its frame or title changes */
+    - (void) embedReport:(BOOL)raised
+    {
+        NSNumber *key = @((uintptr_t)self.hwnd);
+        CAContext *context;
+        NSRect content;
+        NSString *kind;
+        NSDictionary *message;
+
+        if (!macdrv_embed_active() || ![self isVisible] || !embed_connect()) return;
+
+        if (self.alphaValue != 0) [self setAlphaValue:0];
+        [self setIgnoresMouseEvents:YES];
+        if (raised || !embed_z[key])
+        {
+            embed_z[key] = @(++embed_next_z);
+            [self orderBack:nil];
+        }
+
+        context = [self performSelector:@selector(_windowLayerContext)];
+        content = embed_wine_content_rect(self);
+        if (!(self.styleMask & NSWindowStyleMaskTitled))
+            kind = (self.parentWindow || self.latentParentWindow) ? @"popup" : @"normal";
+        else
+            kind = (self.parentWindow || self.latentParentWindow) ? @"dialog" : @"normal";
+
+        message = @{ @"window": key, @"context": @(context ? context.contextId : 0),
+                     @"x": @(NSMinX(content)), @"y": @(NSMinY(content)),
+                     @"width": @(NSWidth(content)), @"height": @(NSHeight(content)),
+                     @"scale": @(self.backingScaleFactor), @"title": self.title ?: @"",
+                     @"z": embed_z[key], @"kind": kind };
+        if ([embed_sent[key] isEqual:message]) return;
+        embed_sent[key] = message;
+        embed_send(message);
+        if (getenv("WINEMAC_EMBED_DEBUG"))
+        {
+            NSView *root = self.contentView.superview ?: self.contentView;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                embed_dump_layers(root.layer, 0);
+            });
+        }
+    }
+
+    - (void) embedGone
+    {
+        NSNumber *key = @((uintptr_t)self.hwnd);
+
+        if (!macdrv_embed_active() || !embed_sent[key]) return;
+        [embed_sent removeObjectForKey:key];
+        [embed_z removeObjectForKey:key];
+        if (embed_focus_hwnd == self.hwnd) embed_focus_hwnd = NULL;
+        embed_send(@{ @"window": key, @"gone": @YES });
+    }
+
+@end
+
+void macdrv_embed_cursor_hidden(int hidden)
+{
+    static int last = -1;
+    if (!macdrv_embed_active() || embed_fd < 0 || hidden == last) return;
+    last = hidden;
+    embed_send(@{ @"cursor": hidden ? @"hidden" : @"shown" });
 }
