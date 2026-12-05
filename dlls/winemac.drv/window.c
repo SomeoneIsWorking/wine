@@ -1247,6 +1247,12 @@ void macdrv_DestroyWindow(HWND hwnd)
     if (hwnd == get_capture()) macdrv_SetCapture(0, 0);
     if (data->drag_event) NtSetEvent(data->drag_event, NULL);
 
+    if (data->dxmt_surface)
+    {
+        macdrv_client_surface_detach(&data->dxmt_surface->client);
+        client_surface_release(&data->dxmt_surface->client);
+        data->dxmt_surface = NULL;
+    }
     destroy_cocoa_window(data);
 
     CFDictionaryRemoveValue(win_datas, hwnd);
@@ -1645,6 +1651,7 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
     }
 
 done:
+    if (data->dxmt_surface) macdrv_client_surface_update(&data->dxmt_surface->client);
     release_win_data(data);
 }
 
@@ -2164,3 +2171,95 @@ void init_win_context(void)
     pthread_mutex_init(&win_data_mutex, &attr);
     pthread_mutexattr_destroy(&attr);
 }
+
+
+/***********************************************************************
+ *              macdrv_functions
+ *
+ * Function table that DXMT's winemetal.so finds with dlsym(RTLD_DEFAULT, "macdrv_functions") to put
+ * a Metal layer on a window's client view. DXMT reads the window data in Wine 8's layout (hwnd,
+ * cocoa_window, cocoa_view, client_cocoa_view), so get_win_data here returns a copy in that shape
+ * that holds the real data until release_win_data, creating the client view first if needed.
+ */
+struct dxmt_win_data
+{
+    HWND                    hwnd;
+    macdrv_window           cocoa_window;
+    macdrv_view             cocoa_view;
+    macdrv_view             client_cocoa_view;
+    struct macdrv_win_data *data;
+};
+
+static struct macdrv_win_data *dxmt_get_win_data(HWND hwnd)
+{
+    struct macdrv_win_data *data = get_win_data(hwnd);
+    struct dxmt_win_data *ret;
+
+    if (!data) return NULL;
+    if (!data->client_view)
+    {
+        /* Wine 9+ only gives a window a client view once a GL or Vulkan surface exists; make one
+           the way winemac's Vulkan path does. win32u only moves and detaches surfaces its own GL
+           and Vulkan code registered, so WindowPosChanged and DestroyWindow look after this one. */
+        struct macdrv_client_surface *surface;
+
+        release_win_data(data);
+        if (!(surface = macdrv_client_surface_create(hwnd))) return NULL;
+        if (!(data = get_win_data(hwnd)))
+        {
+            client_surface_release(&surface->client);
+            return NULL;
+        }
+        if (data->dxmt_surface) client_surface_release(&data->dxmt_surface->client);
+        data->dxmt_surface = surface;
+    }
+    TRACE("hwnd %p client view %p\n", hwnd, data->client_view);
+    if (!(ret = malloc(sizeof(*ret))))
+    {
+        release_win_data(data);
+        return NULL;
+    }
+    ret->hwnd = data->hwnd;
+    ret->cocoa_window = data->cocoa_window;
+    ret->cocoa_view = data->client_view;
+    ret->client_cocoa_view = data->client_view;
+    ret->data = data;
+    return (struct macdrv_win_data *)ret;
+}
+
+static void dxmt_release_win_data(struct macdrv_win_data *data)
+{
+    struct dxmt_win_data *wrap = (struct dxmt_win_data *)data;
+
+    if (!wrap) return;
+    release_win_data(wrap->data);
+    free(wrap);
+}
+
+struct macdrv_functions_t
+{
+    void *macdrv_init_display_devices;
+    struct macdrv_win_data *(*get_win_data)(HWND hwnd);
+    void (*release_win_data)(struct macdrv_win_data *data);
+    macdrv_window (*macdrv_get_cocoa_window)(HWND hwnd, BOOL require_on_screen);
+    macdrv_metal_device (*macdrv_create_metal_device)(void);
+    void (*macdrv_release_metal_device)(macdrv_metal_device d);
+    macdrv_metal_view (*macdrv_view_create_metal_view)(macdrv_view v, macdrv_metal_device d);
+    macdrv_metal_layer (*macdrv_view_get_metal_layer)(macdrv_metal_view v);
+    void (*macdrv_view_release_metal_view)(macdrv_metal_view v);
+    void *on_main_thread;
+};
+
+__attribute__((visibility("default"))) const struct macdrv_functions_t macdrv_functions =
+{
+    NULL,
+    dxmt_get_win_data,
+    dxmt_release_win_data,
+    macdrv_get_cocoa_window,
+    macdrv_create_metal_device,
+    macdrv_release_metal_device,
+    macdrv_view_create_metal_view,
+    macdrv_view_get_metal_layer,
+    macdrv_view_release_metal_view,
+    NULL,
+};
