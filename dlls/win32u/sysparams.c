@@ -2236,7 +2236,17 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     }
     else
     {
+        DEVMODEW old_physical;
+
         if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &virtual ) || is_detached_mode( &virtual ))
+            virtual = physical;
+        /* the host display changed size while no app had picked a mode of its own: follow it, as a
+           real monitor's current mode would, rather than keeping the old size as an emulated mode */
+        else if (read_source_mode( source->key, WINE_ENUM_PHYSICAL_SETTINGS, &old_physical ) &&
+                 (old_physical.dmPelsWidth != physical.dmPelsWidth ||
+                  old_physical.dmPelsHeight != physical.dmPelsHeight) &&
+                 virtual.dmPelsWidth == old_physical.dmPelsWidth &&
+                 virtual.dmPelsHeight == old_physical.dmPelsHeight)
             virtual = physical;
 
         if ((virtual_modes = get_virtual_modes( current, &physical, host_modes, host_modes_count, &virtual_count )))
