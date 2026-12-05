@@ -1098,6 +1098,10 @@ static void macdrv_client_surface_detach(struct client_surface *client)
         }
 
         macdrv_dispose_view(surface->cocoa_view);
+        /* Detach can run twice: macdrv_DestroyWindow detaches the DXMT surface itself, and
+           win32u detaches it again when the last reference goes. The view is gone after the
+           first, and disposing it again crashes the Cocoa main thread. */
+        surface->cocoa_view = NULL;
     }
 }
 
