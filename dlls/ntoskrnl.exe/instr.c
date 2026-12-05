@@ -29,6 +29,7 @@
 #define WIN32_NO_STATUS
 #include "ddk/wdm.h"
 #include "excpt.h"
+#include "rtlsupportapi.h"
 #include "wine/debug.h"
 
 #define KSHARED_USER_DATA_PAGE_SIZE 0x1000
@@ -480,7 +481,13 @@ WINE_DEFAULT_DEBUG_CHANNEL(int);
 #define REX_R   4
 #define REX_W   8
 
-#define MSR_LSTAR   0xc0000082
+#define MSR_DEBUGCTL   0x1d9
+#define MSR_HYPERV     0x40000000
+#define MSR_HYPERV2    0x40000001
+#define MSR_KVM        0x4b564d00
+#define MSR_LSTAR      0xc0000082
+
+#define VMW_PORT       0x5658
 
 #define REGMODRM_MOD( regmodrm, rex )   ((regmodrm) >> 6)
 #define REGMODRM_REG( regmodrm, rex )   (((regmodrm) >> 3) & 7) | (((rex) & REX_R) ? 8 : 0)
@@ -732,10 +739,10 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
             TRACE( "mov cr%u,%s at %Ix\n", reg, reg_names[rm], context->Rip );
             switch (reg)
             {
-            case 0: *data = 0x10; break; /* FIXME: set more bits ? */
+            case 0: *data = CR0_PE|CR0_ET|CR0_NE|CR0_WP|CR0_AM|CR0_PG; break;
             case 2: *data = 0; break;
             case 3: *data = 0; break;
-            case 4: *data = 0; break;
+            case 4: *data = 0x20; break;
             case 8: *data = 0; break;
             default: return ExceptionContinueSearch;
             }
@@ -813,6 +820,20 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
                 ULONG_PTR syscall_address = (ULONG_PTR)fake_syscall_function;
                 context->Rdx = (ULONG)(syscall_address >> 32);
                 context->Rax = (ULONG)syscall_address;
+                break;
+            }
+            case MSR_HYPERV:
+            case MSR_HYPERV2:
+            case MSR_KVM:
+            {
+                /* we are not a VM */
+                return ExceptionContinueSearch;
+            }
+            case MSR_DEBUGCTL:
+            {
+                TRACE("MSR_DEBUGCTL, returning 0.\n");
+                context->Rdx = 0;
+                context->Rax = 0;
                 break;
             }
             default:
@@ -902,13 +923,71 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
         }
         break;  /* Unable to emulate it */
     }
+    case 0xed: /* inl eAX, DX */
+    {
+        WORD port = context->Rdx & 0xffff;
 
+        switch (port)
+        {
+            /* we are not a VM! */
+            case VMW_PORT:
+                context->Rax = 0;
+                context->Rip += prefixlen + 1;
+                return ExceptionContinueExecution;
+            default:
+                FIXME("Unkown port %#x!\n", port);
+                return ExceptionContinueSearch;
+        }
+    }
     case 0xfa: /* cli */
     case 0xfb: /* sti */
         context->Rip += prefixlen + 1;
         return ExceptionContinueExecution;
     }
     return ExceptionContinueSearch;  /* Unable to emulate it */
+}
+
+
+#define KERNEL_RETURN_TAG 0xffff800000000000ull
+
+/* strip the tag added by call_driver_init(), only for returns into ntoskrnl */
+static BOOL strip_kernel_return( ULONG_PTR *addr )
+{
+    void *self, *target;
+
+    if ((*addr & KERNEL_RETURN_TAG) != KERNEL_RETURN_TAG) return FALSE;
+    RtlPcToFileHeader( (void *)strip_kernel_return, &self );
+    if (!RtlPcToFileHeader( (void *)(*addr & ~KERNEL_RETURN_TAG), &target ) || target != self)
+        return FALSE;
+    *addr &= ~KERNEL_RETURN_TAG;
+    return TRUE;
+}
+
+/* handle a driver returning to a tagged kernel-space address */
+static BOOL emulate_kernel_return( EXCEPTION_RECORD *record, CONTEXT *context )
+{
+    const BYTE *instr = (const BYTE *)context->Rip;
+    ULONG_PTR addr = context->Rip;
+    unsigned int pop = 0;
+
+    /* AMD reports the fault at the non-canonical target */
+    if (strip_kernel_return( &addr ))
+    {
+        context->Rip = addr;
+        return TRUE;
+    }
+
+    /* Intel reports a general protection fault at the ret instruction itself */
+    if (record->NumberParameters < 2 || record->ExceptionInformation[1] != ~(ULONG_PTR)0) return FALSE;
+    if (*instr == 0xf2 || *instr == 0xf3) instr++;  /* bnd / rep */
+    if (*instr == 0xc2) pop = *(const WORD *)(instr + 1);
+    else if (*instr != 0xc3) return FALSE;
+
+    addr = *(const ULONG_PTR *)context->Rsp;
+    if (!strip_kernel_return( &addr )) return FALSE;
+    context->Rip = addr;
+    context->Rsp += sizeof(ULONG_PTR) + pop;
+    return TRUE;
 }
 
 
@@ -922,6 +1001,12 @@ LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs )
 {
     EXCEPTION_RECORD *record = ptrs->ExceptionRecord;
     CONTEXT *context = ptrs->ContextRecord;
+
+    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && emulate_kernel_return( record, context ))
+    {
+        TRACE( "returning from kernel-mode call to rip=%Ix\n", context->Rip );
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
 
     if (record->ExceptionCode == EXCEPTION_PRIV_INSTRUCTION ||
         (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&

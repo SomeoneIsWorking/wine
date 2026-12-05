@@ -24,17 +24,21 @@
 
 #include "config.h"
 
+#include <errno.h>
 #include <linux/input.h>
 #undef SW_MAX /* Also defined in winuser.rh */
 #include <math.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
+#include <time.h>
 
 #define OEMRESOURCE
 
 #include "waylanddrv.h"
 #include "wine/debug.h"
 
-WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
+WINE_DEFAULT_DEBUG_CHANNEL(cursor);
 
 /* The cursor-shape-v1 protocol file references the zwp_tablet_tool_v2
  * interface object. Since we don't currently use the tablet protocol,
@@ -121,12 +125,24 @@ static HWND wayland_pointer_get_focused_hwnd(void)
     return hwnd;
 }
 
+static void wayland_pointer_reset_frame(void)
+{
+    struct wayland_pointer_frame *frame = &process_wayland.pointer.frame;
+
+    frame->dx = frame->dy = 0.0;
+    frame->dx_raw = frame->dy_raw = 0.0;
+    frame->horz_scroll = frame->scroll = 0.0;
+    frame->horz_axis = frame->axis = 0.0;
+    frame->flags = 0;
+}
+
 static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
 {
-    INPUT input = {0};
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+    struct wayland_pointer_frame *frame = &pointer->frame;
     RECT *window_rect;
     HWND hwnd;
-    POINT screen;
+    POINT screen = { wl_fixed_to_double(sx), wl_fixed_to_double(sy) };
     struct wayland_surface *surface;
     struct wayland_win_data *data;
 
@@ -140,10 +156,7 @@ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
 
     window_rect = &surface->window.rect;
 
-    wayland_surface_coords_to_window(surface,
-                                     wl_fixed_to_double(sx),
-                                     wl_fixed_to_double(sy),
-                                     (int *)&screen.x, (int *)&screen.y);
+    screen = map_point_from_surface(surface, screen);
     screen.x += window_rect->left;
     screen.y += window_rect->top;
     /* Sometimes, due to rounding, we may end up with pointer coordinates
@@ -155,16 +168,17 @@ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
 
     wayland_win_data_release(data);
 
-    input.type = INPUT_MOUSE;
-    input.mi.dx = screen.x;
-    input.mi.dy = screen.y;
-    input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+    pthread_mutex_lock(&pointer->mutex);
+
+    frame->x = screen.x;
+    frame->y = screen.y;
+    frame->flags |= WAYLAND_POINTER_FRAME_ABSOLUTE;
+
+    pthread_mutex_unlock(&pointer->mutex);
 
     TRACE("hwnd=%p wayland_xy=%.2f,%.2f screen_xy=%d,%d\n",
           hwnd, wl_fixed_to_double(sx), wl_fixed_to_double(sy),
           screen.x, screen.y);
-
-    NtUserSendHardwareInput(hwnd, 0, &input, 0);
 }
 
 static void pointer_handle_motion(void *data, struct wl_pointer *wl_pointer,
@@ -172,13 +186,14 @@ static void pointer_handle_motion(void *data, struct wl_pointer *wl_pointer,
 {
     struct wayland_pointer *pointer = &process_wayland.pointer;
 
-    /* Ignore absolute motion events if in relative mode. */
-    if (pointer->zwp_relative_pointer_v1) return;
+    /* If the pointer is locked then it may not respect the win32u position */
+    if (pointer->zwp_locked_pointer_v1) return;
 
     pointer_handle_motion_internal(sx, sy);
 }
 
 static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor);
+static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer);
 
 static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
                                  uint32_t serial, struct wl_surface *wl_surface,
@@ -201,6 +216,8 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
     pointer->enter_serial = serial;
     pthread_mutex_unlock(&pointer->mutex);
 
+    wayland_pointer_reset_frame();
+
     /* The cursor is undefined at every enter, so we set it again with
      * the latest information we have. */
     wayland_set_cursor(hwnd, NULL, FALSE);
@@ -209,6 +226,7 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
      * window first appears beneath the pointer and won't get a separate
      * motion event. */
     pointer_handle_motion_internal(sx, sy);
+    pointer_handle_frame(NULL, pointer->wl_pointer);
 }
 
 static void pointer_handle_leave(void *data, struct wl_pointer *wl_pointer,
@@ -261,10 +279,17 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
     }
 
     if (state == WL_POINTER_BUTTON_STATE_RELEASED) input.mi.dwFlags <<= 1;
+    else wayland_cancel_layer_menu_if_needed(hwnd);
 
     pthread_mutex_lock(&pointer->mutex);
     pointer->button_serial = state == WL_POINTER_BUTTON_STATE_PRESSED ?
                              serial : 0;
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED)
+    {
+        pointer->popup_serial = serial;
+        pointer->popup_serial_hwnd = hwnd;
+        pointer->popup_serial_time = wayland_time_ms();
+    }
     pthread_mutex_unlock(&pointer->mutex);
 
     TRACE("hwnd=%p button=%#x state=%u\n", hwnd, button, state);
@@ -272,13 +297,116 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
     NtUserSendHardwareInput(hwnd, 0, &input, 0);
 }
 
-static void pointer_handle_axis(void *data, struct wl_pointer *wl_pointer,
+static void pointer_handle_axis(void *user_data, struct wl_pointer *wl_pointer,
                                 uint32_t time, uint32_t axis, wl_fixed_t value)
 {
+    HWND hwnd;
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+    struct wayland_pointer_frame *frame = &pointer->frame;
+    /* on KWin one tick is 15.0 of whatever unit this is */
+    double scroll = wl_fixed_to_double(value) / 15.0;
+
+    if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
+
+    switch (axis)
+    {
+        case WL_POINTER_AXIS_VERTICAL_SCROLL:
+            frame->axis += -scroll * WHEEL_DELTA;
+            frame->flags |= WAYLAND_POINTER_FRAME_AXIS;
+            break;
+        case WL_POINTER_AXIS_HORIZONTAL_SCROLL:
+            frame->horz_axis += scroll * WHEEL_DELTA;
+            frame->flags |= WAYLAND_POINTER_FRAME_AXIS_HORZ;
+            break;
+        default: break;
+    }
+
+    TRACE("hwnd %p scroll %.3f\n", hwnd, scroll);
 }
 
 static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
 {
+    INPUT input = {0};
+    HWND hwnd;
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+    struct wayland_pointer_frame *frame = &pointer->frame;
+
+    if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
+
+    TRACE("hwnd %p\n", hwnd);
+
+    input.type = INPUT_MOUSE;
+    input.mi.dwFlags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE;
+
+    if (frame->flags & WAYLAND_POINTER_FRAME_ABSOLUTE)
+    {
+        input.mi.dx = frame->x;
+        input.mi.dy = frame->y;
+        NtUserSendHardwareInput(hwnd, SEND_HWMSG_NO_RAW, &input, 0);
+    }
+
+    input.mi.dwFlags &= ~MOUSEEVENTF_ABSOLUTE;
+
+    if (frame->flags & WAYLAND_POINTER_FRAME_RELATIVE)
+    {
+        input.mi.dx = round(frame->dx);
+        input.mi.dy = round(frame->dy);
+        frame->dx -= input.mi.dx;
+        frame->dy -= input.mi.dy;
+        if (input.mi.dx != 0 || input.mi.dy != 0)
+            NtUserSendHardwareInput(hwnd, SEND_HWMSG_NO_RAW, &input, 0);
+
+        input.mi.dx = round(frame->dx_raw);
+        input.mi.dy = round(frame->dy_raw);
+        frame->dx_raw -= input.mi.dx;
+        frame->dy_raw -= input.mi.dy;
+        if (input.mi.dx != 0 || input.mi.dy != 0)
+            NtUserSendHardwareInput(0, SEND_HWMSG_NO_MSG, &input, 0);
+    }
+
+    input.mi.dwFlags = MOUSEEVENTF_WHEEL;
+    input.mi.dx = input.mi.dy = 0;
+
+    if (frame->flags & WAYLAND_POINTER_FRAME_DISCRETE_WHEEL)
+    {
+        input.mi.mouseData = frame->scroll;
+        if (input.mi.mouseData)
+            NtUserSendHardwareInput(hwnd, 0, &input, 0);
+    }
+    else if (frame->flags & WAYLAND_POINTER_FRAME_AXIS)
+    {
+        /* many apps cannot handle high resolution scrolling */
+        input.mi.mouseData = trunc(frame->axis / WHEEL_DELTA) * WHEEL_DELTA;
+        frame->axis -= (int)input.mi.mouseData;
+        if (input.mi.mouseData)
+            NtUserSendHardwareInput(hwnd, 0, &input, 0);
+    }
+
+    input.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+
+    if (frame->flags & WAYLAND_POINTER_FRAME_DISCRETE_WHEEL_HORZ)
+    {
+        input.mi.mouseData = frame->horz_scroll;
+        if (input.mi.mouseData)
+            NtUserSendHardwareInput(hwnd, 0, &input, 0);
+    }
+    else if (frame->flags & WAYLAND_POINTER_FRAME_AXIS_HORZ)
+    {
+        /* many apps cannot handle high resolution scrolling */
+        input.mi.mouseData = trunc(frame->horz_axis / WHEEL_DELTA) * WHEEL_DELTA;
+        frame->horz_axis -= (int)input.mi.mouseData;
+        if (input.mi.mouseData)
+            NtUserSendHardwareInput(hwnd, 0, &input, 0);
+    }
+
+    if (frame->flags & WAYLAND_POINTER_FRAME_AXIS_STOP)
+        frame->axis = 0.0;
+
+    if (frame->flags & WAYLAND_POINTER_FRAME_AXIS_HORZ_STOP)
+        frame->horz_axis = 0.0;
+
+    frame->flags = 0;
+    frame->scroll = frame->horz_scroll = 0;
 }
 
 static void pointer_handle_axis_source(void *data, struct wl_pointer *wl_pointer,
@@ -289,34 +417,56 @@ static void pointer_handle_axis_source(void *data, struct wl_pointer *wl_pointer
 static void pointer_handle_axis_stop(void *data, struct wl_pointer *wl_pointer,
                                      uint32_t time, uint32_t axis)
 {
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+    struct wayland_pointer_frame *frame = &pointer->frame;
+    HWND hwnd;
+
+    if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
+
+    switch (axis)
+    {
+        case WL_POINTER_AXIS_HORIZONTAL_SCROLL:
+            frame->flags |= WAYLAND_POINTER_FRAME_AXIS_HORZ_STOP;
+            break;
+        case WL_POINTER_AXIS_VERTICAL_SCROLL:
+            frame->flags |= WAYLAND_POINTER_FRAME_AXIS_STOP;
+            break;
+        default: break;
+    }
+
+    TRACE("hwnd %p axis %u\n", hwnd, axis);
+}
+
+static void pointer_handle_axis_value120(void *data, struct wl_pointer *wl_pointer,
+                                         uint32_t axis, int32_t value120)
+{
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+    struct wayland_pointer_frame *frame = &pointer->frame;
+    HWND hwnd;
+
+    if (!value120) return;
+    if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
+
+    switch (axis)
+    {
+        case WL_POINTER_AXIS_VERTICAL_SCROLL:
+            frame->flags |= WAYLAND_POINTER_FRAME_DISCRETE_WHEEL;
+            frame->scroll += -value120;
+            break;
+        case WL_POINTER_AXIS_HORIZONTAL_SCROLL:
+            frame->flags |= WAYLAND_POINTER_FRAME_DISCRETE_WHEEL_HORZ;
+            frame->horz_scroll += value120;
+            break;
+        default: break;
+    }
+
+    TRACE("hwnd=%p axis=%u value120=%d\n", hwnd, axis, value120);
 }
 
 static void pointer_handle_axis_discrete(void *data, struct wl_pointer *wl_pointer,
                                          uint32_t axis, int32_t discrete)
 {
-    INPUT input = {0};
-    HWND hwnd;
-
-    if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
-
-    input.type = INPUT_MOUSE;
-
-    switch (axis)
-    {
-    case WL_POINTER_AXIS_VERTICAL_SCROLL:
-        input.mi.dwFlags = MOUSEEVENTF_WHEEL;
-        input.mi.mouseData = -WHEEL_DELTA * discrete;
-        break;
-    case WL_POINTER_AXIS_HORIZONTAL_SCROLL:
-        input.mi.dwFlags = MOUSEEVENTF_HWHEEL;
-        input.mi.mouseData = WHEEL_DELTA * discrete;
-        break;
-    default: break;
-    }
-
-    TRACE("hwnd=%p axis=%u discrete=%d\n", hwnd, axis, discrete);
-
-    NtUserSendHardwareInput(hwnd, 0, &input, 0);
+    pointer_handle_axis_value120(data, wl_pointer, axis, WHEEL_DELTA * discrete);
 }
 
 static const struct wl_pointer_listener pointer_listener =
@@ -329,7 +479,10 @@ static const struct wl_pointer_listener pointer_listener =
     pointer_handle_frame,
     pointer_handle_axis_source,
     pointer_handle_axis_stop,
-    pointer_handle_axis_discrete
+    pointer_handle_axis_discrete,
+#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
+    pointer_handle_axis_value120
+#endif
 };
 
 /**********************************************************************
@@ -345,17 +498,38 @@ static void wayland_motion_delta_to_window(struct wayland_surface *surface,
     *window_y = surface_y * surface->window.scale;
 }
 
+/* Some compositors seem to have broken rawinput so allow users to disable/adjust sensitivity */
+static double get_rawinput_scale(void)
+{
+    static double cached = -1.0;
+    const char *env;
+
+    if (cached != -1.0) return cached;
+
+    cached = 1.0;
+    if ((env = getenv("WAYLANDDRV_RAWINPUT")))
+    {
+        /* an invalid value would return 0, disabling rawinput */
+        cached = strtod(env, NULL);
+        if (cached < 0) cached = 0;
+    }
+
+    return cached;
+}
+
 static void relative_pointer_v1_relative_motion(void *private,
                                                 struct zwp_relative_pointer_v1 *zwp_relative_pointer_v1,
                                                 uint32_t utime_hi, uint32_t utime_lo,
                                                 wl_fixed_t dx, wl_fixed_t dy,
                                                 wl_fixed_t dx_unaccel, wl_fixed_t dy_unaccel)
 {
-    INPUT input = {0};
     HWND hwnd;
     struct wayland_win_data *data;
     double screen_x = 0.0, screen_y = 0.0;
+    double raw_x = 0.0, raw_y = 0.0;
+    double scale = get_rawinput_scale();
     struct wayland_pointer *pointer = &process_wayland.pointer;
+    struct wayland_pointer_frame *frame = &pointer->frame;
 
     if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
     if (!(data = wayland_win_data_get(hwnd))) return;
@@ -366,26 +540,25 @@ static void relative_pointer_v1_relative_motion(void *private,
                                    &screen_x, &screen_y);
     wayland_win_data_release(data);
 
-    pthread_mutex_lock(&pointer->mutex);
+    if (scale > 0.0)
+    {
+        raw_x = wl_fixed_to_double(dx_unaccel) * scale;
+        raw_y = wl_fixed_to_double(dy_unaccel) * scale;
+    }
+    else
+    {
+        raw_x = screen_x;
+        raw_y = screen_y;
+    }
 
-    pointer->accum_x += screen_x;
-    pointer->accum_y += screen_y;
+    frame->dx_raw += raw_x;
+    frame->dy_raw += raw_y;
+    frame->dx += screen_x;
+    frame->dy += screen_y;
+    frame->flags |= WAYLAND_POINTER_FRAME_RELATIVE;
 
-    input.type = INPUT_MOUSE;
-    input.mi.dx = round(pointer->accum_x);
-    input.mi.dy = round(pointer->accum_y);
-    input.mi.dwFlags = MOUSEEVENTF_MOVE;
-
-    pointer->accum_x -= input.mi.dx;
-    pointer->accum_y -= input.mi.dy;
-
-    pthread_mutex_unlock(&pointer->mutex);
-
-    TRACE("hwnd=%p wayland_dxdy=%.2f,%.2f accum_dxdy=%d,%d\n",
-          hwnd, wl_fixed_to_double(dx), wl_fixed_to_double(dy),
-          input.mi.dx, input.mi.dy);
-
-    NtUserSendHardwareInput(hwnd, 0, &input, 0);
+    TRACE("hwnd=%p screen=%.2f,%.2f raw=%.2f,%.2f accum=%.2f,%.2f\n",
+          hwnd, screen_x, screen_y, raw_x, raw_y, frame->dx_raw, frame->dy_raw);
 }
 
 static const struct zwp_relative_pointer_v1_listener relative_pointer_v1_listener =
@@ -401,8 +574,22 @@ void wayland_pointer_init(struct wl_pointer *wl_pointer)
     pointer->wl_pointer = wl_pointer;
     pointer->focused_hwnd = NULL;
     pointer->enter_serial = 0;
+    if (process_wayland.zwp_relative_pointer_manager_v1)
+    {
+        pointer->zwp_relative_pointer_v1 =
+            zwp_relative_pointer_manager_v1_get_relative_pointer(
+                process_wayland.zwp_relative_pointer_manager_v1,
+                pointer->wl_pointer);
+    }
     pthread_mutex_unlock(&pointer->mutex);
+
     wl_pointer_add_listener(pointer->wl_pointer, &pointer_listener, NULL);
+    if (pointer->zwp_relative_pointer_v1)
+    {
+        zwp_relative_pointer_v1_add_listener(pointer->zwp_relative_pointer_v1,
+                                             &relative_pointer_v1_listener,
+                                             NULL);
+    }
 }
 
 void wayland_pointer_deinit(void)
@@ -521,68 +708,139 @@ static BOOL cursor_buffer_is_transparent(struct wayland_shm_buffer *shm_buffer)
     return TRUE;
 }
 
+/* Create the buffer and the scaled hotspot for one cursor image. */
+static struct wayland_shm_buffer *create_cursor_image_buffer(HCURSOR hcursor, double scale,
+                                                             int *hotspot_x, int *hotspot_y)
+{
+    struct wayland_shm_buffer *shm_buffer = NULL;
+    ICONINFOEXW info = {0};
+    int x, y;
+
+    if (!get_icon_info(hcursor, &info))
+    {
+        ERR("Failed to get icon info for cursor=%p\n", hcursor);
+        return NULL;
+    }
+
+    if (info.hbmColor)
+    {
+        HDC hdc = NtGdiCreateCompatibleDC(0);
+        shm_buffer = wayland_shm_buffer_from_color_bitmaps(hdc, info.hbmColor, info.hbmMask, FALSE);
+        NtGdiDeleteObjectApp(hdc);
+    }
+    else
+    {
+        shm_buffer = create_mono_cursor_buffer(info.hbmMask);
+    }
+
+    if (info.hbmColor) NtGdiDeleteObjectApp(info.hbmColor);
+    if (info.hbmMask) NtGdiDeleteObjectApp(info.hbmMask);
+
+    if (!shm_buffer)
+    {
+        ERR("Failed to create shm_buffer for cursor=%p\n", hcursor);
+        return NULL;
+    }
+
+    x = info.xHotspot;
+    y = info.yHotspot;
+
+    /* Make sure the hotspot is valid. */
+    if (x >= shm_buffer->width || y >= shm_buffer->height)
+    {
+        x = shm_buffer->width / 2;
+        y = shm_buffer->height / 2;
+    }
+
+    *hotspot_x = round(x / scale);
+    *hotspot_y = round(y / scale);
+
+    return shm_buffer;
+}
+
+static void wayland_cursor_free_frames(struct wayland_cursor *cursor)
+{
+    UINT i;
+
+    for (i = 0; i < cursor->num_frames; i++)
+        if (cursor->frames[i].shm_buffer)
+            wayland_shm_buffer_unref(cursor->frames[i].shm_buffer);
+    free(cursor->frames);
+    cursor->frames = NULL;
+    cursor->num_frames = 0;
+    cursor->current_frame = 0;
+}
+
+/* Render every step of an animated cursor. Returns FALSE for a static
+ * cursor, or if a frame can't be rendered, so that the caller falls back to
+ * showing a single image. */
+static BOOL wayland_cursor_create_frames(struct wayland_cursor *cursor,
+                                         HCURSOR hcursor, double scale)
+{
+    struct wayland_cursor_frame *frames;
+    DWORD delay_jiffies, num_steps;
+    UINT i;
+
+    if (!NtUserGetCursorFrameInfo(hcursor, 0, &delay_jiffies, &num_steps)) return FALSE;
+    /* win32u reports ~0 steps for an animation with a single step. */
+    if (num_steps <= 1 || num_steps == ~0u) return FALSE;
+    if (num_steps > 256) num_steps = 256;
+
+    if (!(frames = calloc(num_steps, sizeof(*frames)))) return FALSE;
+
+    for (i = 0; i < num_steps; i++)
+    {
+        HCURSOR frame = NtUserGetCursorFrameInfo(hcursor, i, &delay_jiffies, &num_steps);
+
+        if (!frame ||
+            !(frames[i].shm_buffer = create_cursor_image_buffer(frame, scale,
+                                                                &frames[i].hotspot_x,
+                                                                &frames[i].hotspot_y)))
+        {
+            WARN("Failed to create frame %u of cursor=%p, not animating\n", i, hcursor);
+            cursor->frames = frames;
+            cursor->num_frames = i;
+            wayland_cursor_free_frames(cursor);
+            return FALSE;
+        }
+
+        /* The delay is in jiffies (1/60 s). */
+        frames[i].delay_ms = delay_jiffies ? max(delay_jiffies * 100 / 6, 10) : 100;
+    }
+
+    TRACE("cursor=%p has %u frames\n", hcursor, i);
+
+    cursor->frames = frames;
+    cursor->num_frames = i;
+    cursor->current_frame = 0;
+    cursor->shm_buffer = frames[0].shm_buffer;
+    wayland_shm_buffer_ref(cursor->shm_buffer);
+    cursor->hotspot_x = frames[0].hotspot_x;
+    cursor->hotspot_y = frames[0].hotspot_y;
+    return TRUE;
+}
+
 static void wayland_pointer_update_cursor_buffer(HCURSOR hcursor, double scale)
 {
     struct wayland_cursor *cursor = &process_wayland.pointer.cursor;
-    ICONINFOEXW info = {0};
 
-    if (!hcursor) goto clear_cursor;
-
-    /* Create a new buffer for the specified cursor. */
+    /* Create new buffers for the specified cursor. */
+    wayland_cursor_free_frames(cursor);
     if (cursor->shm_buffer)
     {
         wayland_shm_buffer_unref(cursor->shm_buffer);
         cursor->shm_buffer = NULL;
     }
 
-    if (!get_icon_info(hcursor, &info))
-    {
-        ERR("Failed to get icon info for cursor=%p\n", hcursor);
-        goto clear_cursor;
-    }
+    if (!hcursor) return;
 
-    if (info.hbmColor)
-    {
-        HDC hdc = NtGdiCreateCompatibleDC(0);
-        cursor->shm_buffer =
-            wayland_shm_buffer_from_color_bitmaps(hdc, info.hbmColor, info.hbmMask);
-        NtGdiDeleteObjectApp(hdc);
-    }
-    else
-    {
-        cursor->shm_buffer = create_mono_cursor_buffer(info.hbmMask);
-    }
+    if (wayland_cursor_create_frames(cursor, hcursor, scale)) return;
 
-    if (info.hbmColor) NtGdiDeleteObjectApp(info.hbmColor);
-    if (info.hbmMask) NtGdiDeleteObjectApp(info.hbmMask);
+    cursor->shm_buffer = create_cursor_image_buffer(hcursor, scale,
+                                                    &cursor->hotspot_x,
+                                                    &cursor->hotspot_y);
 
-    cursor->hotspot_x = info.xHotspot;
-    cursor->hotspot_y = info.yHotspot;
-
-    if (!cursor->shm_buffer)
-    {
-        ERR("Failed to create shm_buffer for cursor=%p\n", hcursor);
-        goto clear_cursor;
-    }
-
-    if (cursor_buffer_is_transparent(cursor->shm_buffer))
-        goto clear_cursor;
-
-    /* Make sure the hotspot is valid. */
-    if (cursor->hotspot_x >= cursor->shm_buffer->width ||
-        cursor->hotspot_y >= cursor->shm_buffer->height)
-    {
-        cursor->hotspot_x = cursor->shm_buffer->width / 2;
-        cursor->hotspot_y = cursor->shm_buffer->height / 2;
-    }
-
-    cursor->hotspot_x = round(cursor->hotspot_x / scale);
-    cursor->hotspot_y = round(cursor->hotspot_y / scale);
-
-    return;
-
-clear_cursor:
-    if (cursor->shm_buffer)
+    if (cursor->shm_buffer && cursor_buffer_is_transparent(cursor->shm_buffer))
     {
         wayland_shm_buffer_unref(cursor->shm_buffer);
         cursor->shm_buffer = NULL;
@@ -608,6 +866,7 @@ static void wayland_pointer_clear_cursor_surface(void)
         wayland_shm_buffer_unref(cursor->shm_buffer);
         cursor->shm_buffer = NULL;
     }
+    wayland_cursor_free_frames(cursor);
 }
 
 static void wayland_pointer_update_cursor_surface(double scale)
@@ -615,6 +874,8 @@ static void wayland_pointer_update_cursor_surface(double scale)
     struct wayland_cursor *cursor = &process_wayland.pointer.cursor;
 
     if (!cursor->shm_buffer) goto clear_cursor;
+
+    cursor->scale = scale;
 
     if (!cursor->wl_surface)
     {
@@ -659,6 +920,132 @@ static void wayland_pointer_update_cursor_surface(double scale)
 
 clear_cursor:
     wayland_pointer_clear_cursor_surface();
+}
+
+/* Animated cursors: the frames are rendered when the cursor is set, and this
+ * thread attaches them to the cursor surface in turn. It only uses Wayland
+ * objects and the prerendered buffers, all under the pointer mutex. */
+static pthread_once_t cursor_animation_once = PTHREAD_ONCE_INIT;
+static pthread_cond_t cursor_animation_cond;
+static BOOL cursor_animation_ok;
+static struct timespec cursor_animation_deadline;
+
+static void timespec_add_ms(struct timespec *ts, UINT ms)
+{
+    ts->tv_sec += ms / 1000;
+    ts->tv_nsec += (long)(ms % 1000) * 1000000;
+    if (ts->tv_nsec >= 1000000000)
+    {
+        ts->tv_sec++;
+        ts->tv_nsec -= 1000000000;
+    }
+}
+
+static BOOL cursor_animation_active(void)
+{
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+
+    return pointer->cursor.num_frames > 1 && pointer->cursor.wl_surface &&
+           pointer->wl_pointer && pointer->focused_hwnd;
+}
+
+static void *cursor_animation_thread(void *arg)
+{
+    struct wayland_pointer *pointer = &process_wayland.pointer;
+    struct wayland_cursor *cursor = &pointer->cursor;
+    struct wayland_cursor_frame *frame;
+    struct timespec now;
+    sigset_t sigset;
+    UINT delay_ms;
+
+    /* Leave signals to the Wine threads. */
+    sigfillset(&sigset);
+    pthread_sigmask(SIG_BLOCK, &sigset, NULL);
+
+    pthread_mutex_lock(&pointer->mutex);
+    for (;;)
+    {
+        if (!cursor_animation_active())
+        {
+            pthread_cond_wait(&cursor_animation_cond, &pointer->mutex);
+            continue;
+        }
+
+        /* Woken early when the cursor changed: start over with the new state. */
+        if (pthread_cond_timedwait(&cursor_animation_cond, &pointer->mutex,
+                                   &cursor_animation_deadline) != ETIMEDOUT)
+            continue;
+        if (!cursor_animation_active()) continue;
+
+        cursor->current_frame = (cursor->current_frame + 1) % cursor->num_frames;
+        frame = &cursor->frames[cursor->current_frame];
+        /* Updating the surface frees the frames if it fails. */
+        delay_ms = frame->delay_ms;
+
+        wayland_shm_buffer_unref(cursor->shm_buffer);
+        cursor->shm_buffer = frame->shm_buffer;
+        wayland_shm_buffer_ref(cursor->shm_buffer);
+
+        if (frame->hotspot_x != cursor->hotspot_x || frame->hotspot_y != cursor->hotspot_y)
+        {
+            cursor->hotspot_x = frame->hotspot_x;
+            cursor->hotspot_y = frame->hotspot_y;
+            wl_pointer_set_cursor(pointer->wl_pointer, pointer->enter_serial,
+                                  cursor->wl_surface, cursor->hotspot_x,
+                                  cursor->hotspot_y);
+        }
+        wayland_pointer_update_cursor_surface(cursor->scale);
+        wl_display_flush(process_wayland.wl_display);
+
+        /* Don't try to catch up on frames we were too late for. */
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        timespec_add_ms(&cursor_animation_deadline, delay_ms);
+        if (cursor_animation_deadline.tv_sec < now.tv_sec ||
+            (cursor_animation_deadline.tv_sec == now.tv_sec &&
+             cursor_animation_deadline.tv_nsec < now.tv_nsec))
+        {
+            cursor_animation_deadline = now;
+            timespec_add_ms(&cursor_animation_deadline, delay_ms);
+        }
+    }
+
+    return NULL;
+}
+
+static void cursor_animation_init(void)
+{
+    pthread_condattr_t attr;
+    pthread_attr_t thread_attr;
+    pthread_t thread;
+
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&cursor_animation_cond, &attr);
+    pthread_condattr_destroy(&attr);
+
+    pthread_attr_init(&thread_attr);
+    pthread_attr_setdetachstate(&thread_attr, PTHREAD_CREATE_DETACHED);
+    if (!pthread_create(&thread, &thread_attr, cursor_animation_thread, NULL))
+        cursor_animation_ok = TRUE;
+    else
+        ERR("Failed to create the cursor animation thread\n");
+    pthread_attr_destroy(&thread_attr);
+}
+
+/* Called with the pointer mutex held, after the cursor surface has been set. */
+static void wayland_pointer_restart_cursor_animation(void)
+{
+    struct wayland_cursor *cursor = &process_wayland.pointer.cursor;
+
+    if (cursor->num_frames <= 1) return;
+
+    pthread_once(&cursor_animation_once, cursor_animation_init);
+    if (!cursor_animation_ok) return;
+
+    clock_gettime(CLOCK_MONOTONIC, &cursor_animation_deadline);
+    timespec_add_ms(&cursor_animation_deadline,
+                    cursor->frames[cursor->current_frame].delay_ms);
+    pthread_cond_signal(&cursor_animation_cond);
 }
 
 static void reapply_cursor_clipping(void)
@@ -747,30 +1134,25 @@ static void wayland_pointer_clear_cursor_shape(void)
 static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
 {
     struct wayland_pointer *pointer = &process_wayland.pointer;
-    struct wayland_surface *surface;
     struct wayland_win_data *data;
-    double scale;
+    double scale = 1.0;
     BOOL reapply_clip = FALSE;
 
-    if ((data = wayland_win_data_get(hwnd)))
+    /* Serialize the cached cursor and its application, in win_data -> pointer
+     * lock order, so an enter cannot overwrite a concurrent SetCursor update. */
+    data = wayland_win_data_get(hwnd);
+    pthread_mutex_lock(&pointer->mutex);
+    if (data)
     {
-        if (!(surface = data->wayland_surface))
-        {
-            wayland_win_data_release(data);
-            return;
-        }
-        scale = surface->window.scale;
-        if (use_hcursor) surface->hcursor = hcursor;
-        else hcursor = surface->hcursor;
+        /* A hidden window may have no surface yet. Keep its cursor anyway:
+         * the server need not resend an unchanged cursor when it is shown. */
+        if (use_hcursor) data->hcursor = hcursor;
+        else hcursor = data->hcursor;
         use_hcursor = TRUE;
+        if (data->wayland_surface) scale = data->wayland_surface->window.scale;
         wayland_win_data_release(data);
     }
-    else
-    {
-        scale = 1.0;
-    }
 
-    pthread_mutex_lock(&pointer->mutex);
     if (pointer->focused_hwnd == hwnd)
     {
         if ((!use_hcursor && pointer->wp_cursor_shape_device_v1) ||
@@ -788,6 +1170,7 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
                                   pointer->cursor.hotspot_x,
                                   pointer->cursor.hotspot_y);
             wayland_pointer_clear_cursor_shape();
+            wayland_pointer_restart_cursor_animation();
         }
         wl_display_flush(process_wayland.wl_display);
         reapply_clip = TRUE;
@@ -823,40 +1206,8 @@ static void wayland_surface_calc_confine(struct wayland_surface *surface,
         return;
     }
 
-    OffsetRect(&window_clip,
-               -surface->window.rect.left,
-               -surface->window.rect.top);
-    wayland_surface_coords_from_window(surface,
-                                       window_clip.left, window_clip.top,
-                                       (int *)&confine->left, (int *)&confine->top);
-    wayland_surface_coords_from_window(surface,
-                                       window_clip.right, window_clip.bottom,
-                                       (int *)&confine->right, (int *)&confine->bottom);
-}
-
-/**********************************************************************
- *          wayland_surface_client_covers_vscreen
- *
- * Whether a surface window client area covers the whole virtual screen.
- */
-static BOOL wayland_surface_client_covers_vscreen(struct wayland_surface *surface)
-{
-    RECT vscreen_rect, rect;
-
-    /* Get individual system metrics to get coords in thread dpi
-     * (NtUserGetVirtualScreenRect would return values in system dpi). */
-    vscreen_rect.left = NtUserGetSystemMetrics(SM_XVIRTUALSCREEN);
-    vscreen_rect.top = NtUserGetSystemMetrics(SM_YVIRTUALSCREEN);
-    vscreen_rect.right = vscreen_rect.left +
-                         NtUserGetSystemMetrics(SM_CXVIRTUALSCREEN);
-    vscreen_rect.bottom = vscreen_rect.top +
-                          NtUserGetSystemMetrics(SM_CYVIRTUALSCREEN);
-
-    /* FIXME: surface->window.client_rect is in window dpi, whereas
-     * vscreen_rect is in thread dpi. */
-    intersect_rect(&rect, &surface->window.client_rect, &vscreen_rect);
-
-    return EqualRect(&vscreen_rect, &rect);
+    OffsetRect(&window_clip, -surface->window.rect.left, -surface->window.rect.top);
+    *confine = map_rect_to_surface(surface, window_clip);
 }
 
 /***********************************************************************
@@ -866,11 +1217,10 @@ static BOOL wayland_surface_client_covers_vscreen(struct wayland_surface *surfac
  */
 static void wayland_pointer_update_constraint(struct wl_surface *wl_surface,
                                               RECT *confine_rect,
-                                              BOOL covers_vscreen,
                                               BOOL force_lock)
 {
     struct wayland_pointer *pointer = &process_wayland.pointer;
-    BOOL needs_relative, needs_lock, needs_confine, is_visible;
+    BOOL needs_lock, needs_confine, is_visible;
     static unsigned int once;
 
     if (!process_wayland.zwp_pointer_constraints_v1)
@@ -882,7 +1232,7 @@ static void wayland_pointer_update_constraint(struct wl_surface *wl_surface,
 
     is_visible = pointer->cursor.wl_surface || pointer->wp_cursor_shape_device_v1;
     needs_lock = wl_surface &&
-                 (((confine_rect || covers_vscreen) && !is_visible) || force_lock) &&
+                 ((confine_rect && !is_visible) || force_lock) &&
                  pointer->wl_pointer;
     needs_confine = wl_surface && confine_rect && is_visible && !force_lock &&
                     pointer->wl_pointer;
@@ -960,38 +1310,12 @@ static void wayland_pointer_update_constraint(struct wl_surface *wl_surface,
         }
     }
 
-    if (!process_wayland.zwp_relative_pointer_manager_v1)
-    {
-        if (!once++)
-            ERR("zwp_relative_pointer_manager_v1 isn't supported, skipping relative motion\n");
-        return;
-    }
-
-    needs_relative = !is_visible && pointer->constraint_hwnd &&
-                     pointer->constraint_hwnd == pointer->focused_hwnd;
-
-    if (needs_relative && !pointer->zwp_relative_pointer_v1)
-    {
-        pointer->accum_x = pointer->accum_y = 0;
-        pointer->zwp_relative_pointer_v1 =
-            zwp_relative_pointer_manager_v1_get_relative_pointer(
-                process_wayland.zwp_relative_pointer_manager_v1,
-                pointer->wl_pointer);
-        zwp_relative_pointer_v1_add_listener(pointer->zwp_relative_pointer_v1,
-                                             &relative_pointer_v1_listener, NULL);
-        TRACE("Enabling relative motion\n");
-    }
-    else if (!needs_relative && pointer->zwp_relative_pointer_v1)
-    {
-        zwp_relative_pointer_v1_destroy(pointer->zwp_relative_pointer_v1);
-        pointer->zwp_relative_pointer_v1 = NULL;
-        TRACE("Disabling relative motion\n");
-    }
+    TRACE("lock=%u confine=%u\n", needs_lock, needs_confine);
 }
 
 void wayland_pointer_clear_constraint(void)
 {
-    wayland_pointer_update_constraint(NULL, NULL, FALSE, FALSE);
+    wayland_pointer_update_constraint(NULL, NULL, FALSE);
 }
 
 /***********************************************************************
@@ -1010,17 +1334,54 @@ void WAYLAND_SetCursor(HWND hwnd, HCURSOR hcursor)
 BOOL WAYLAND_SetCursorPos(INT x, INT y)
 {
     struct wayland_pointer *pointer = &process_wayland.pointer;
+    POINT pt = {.x = x, .y = y}, surface_pt;
+
+    /* It doesn't make sense to warp a locked pointer, and
+     * reapply_cursor_clippping may not lead to a pClipCursor under all conditions.
+     * Therefore, we need pointer warp handling here but only when the pointer is not locked. */
+    if (process_wayland.wp_pointer_warp_v1 && !pointer->zwp_locked_pointer_v1)
+    {
+        struct wl_surface *wl_surface = NULL;
+        struct wayland_win_data *data;
+
+        if ((data = wayland_win_data_get(NtUserGetForegroundWindow())))
+        {
+            if (data->wayland_surface)
+            {
+                wl_surface = data->wayland_surface->wl_surface;
+                /* SetCursorPos uses screen coordinates, but the protocol expects
+                 * surface-local coordinates, just like the locked-pointer hint. */
+                surface_pt.x = pt.x - data->wayland_surface->window.rect.left;
+                surface_pt.y = pt.y - data->wayland_surface->window.rect.top;
+                surface_pt = map_point_to_surface(data->wayland_surface, surface_pt);
+            }
+
+            wayland_win_data_release(data);
+        }
+
+        if (wl_surface)
+        {
+            pthread_mutex_lock(&pointer->mutex);
+            wp_pointer_warp_v1_warp_pointer(process_wayland.wp_pointer_warp_v1,
+                                            wl_surface, pointer->wl_pointer,
+                                            wl_fixed_from_int(surface_pt.x),
+                                            wl_fixed_from_int(surface_pt.y),
+                                            pointer->enter_serial);
+            pthread_mutex_unlock(&pointer->mutex);
+
+            TRACE("warping to %d,%d\n", x, y);
+            wl_display_flush(process_wayland.wl_display);
+
+            return TRUE;
+        }
+    }
 
     pthread_mutex_lock(&pointer->mutex);
-    if (pointer->zwp_relative_pointer_v1)
-    {
-        pthread_mutex_unlock(&pointer->mutex);
-        return FALSE;
-    }
     pointer->pending_warp = TRUE;
+    pointer->warp = pt;
     pthread_mutex_unlock(&pointer->mutex);
 
-    TRACE("warping to %d,%d\n", x, y);
+    TRACE("pending warp to %d,%d\n", x, y);
     reapply_cursor_clipping();
     return TRUE;
 }
@@ -1035,33 +1396,34 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
     struct wl_surface *wl_surface = NULL;
     struct wayland_surface *surface = NULL;
     struct wayland_win_data *data;
-    BOOL covers_vscreen = FALSE;
     RECT confine_rect;
-    POINT cursor_pos;
-    int warp_x, warp_y;
+    POINT cursor_pos, warp;
 
     TRACE("clip=%s reset=%d\n", wine_dbgstr_rect(clip), reset);
 
     NtUserGetCursorPos(&cursor_pos);
     hwnd = NtUserGetForegroundWindow();
 
+    /* the cursor pos may have changed between SetCursorPos and ClipCursor calls */
+    pthread_mutex_lock(&pointer->mutex);
+    if (pointer->pending_warp) cursor_pos = pointer->warp;
+    pthread_mutex_unlock(&pointer->mutex);
+
     if (!(data = wayland_win_data_get(hwnd))) return FALSE;
     if ((surface = data->wayland_surface))
     {
         wl_surface = surface->wl_surface;
         if (clip) wayland_surface_calc_confine(surface, clip, &confine_rect);
-        covers_vscreen = wayland_surface_client_covers_vscreen(surface);
-        wayland_surface_coords_from_window(surface,
-                cursor_pos.x - surface->window.rect.left,
-                cursor_pos.y - surface->window.rect.top,
-                &warp_x, &warp_y);
+        warp.x = cursor_pos.x - surface->window.rect.left;
+        warp.y = cursor_pos.y - surface->window.rect.top;
+        warp = map_point_to_surface(surface, warp);
     }
     wayland_win_data_release(data);
 
     pthread_mutex_lock(&pointer->mutex);
     if (wl_surface && pointer->pending_warp)
     {
-        wayland_pointer_update_constraint(wl_surface, NULL, FALSE, TRUE);
+        wayland_pointer_update_constraint(wl_surface, NULL, TRUE);
         pointer->pending_warp = FALSE;
     }
 
@@ -1069,15 +1431,15 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
     {
         zwp_locked_pointer_v1_set_cursor_position_hint(
                 pointer->zwp_locked_pointer_v1,
-                wl_fixed_from_int(warp_x),
-                wl_fixed_from_int(warp_y));
+                wl_fixed_from_int(warp.x),
+                wl_fixed_from_int(warp.y));
         pthread_mutex_unlock(&pointer->mutex);
 
         data = wayland_win_data_get(hwnd);
         wl_surface_commit(wl_surface);
         wayland_win_data_release(data);
-        TRACE("position hint hwnd=%p wayland_xy=%d,%d screen_xy=%d,%d\n",
-                hwnd, warp_x, warp_y, cursor_pos.x, cursor_pos.y);
+        TRACE("position hint hwnd=%p wayland_xy=%s screen_xy=%s\n",
+                hwnd, wine_dbgstr_point(&warp), wine_dbgstr_point(&cursor_pos));
         pthread_mutex_lock(&pointer->mutex);
     }
 
@@ -1086,9 +1448,18 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
     * so we can access it without having the win data lock. */
     wayland_pointer_update_constraint(wl_surface,
                                       (clip && wl_surface) ? &confine_rect : NULL,
-                                      covers_vscreen,
                                       FALSE);
     pthread_mutex_unlock(&pointer->mutex);
+
+    /* Constraint state belongs to the parent surface, not the independently
+     * presented client. Flush alone does not apply double-buffered state.
+     * Keep the earlier hint commit before unlocking the pointer as well. */
+    if (wl_surface && (data = wayland_win_data_get(hwnd)))
+    {
+        if (data->wayland_surface && data->wayland_surface->wl_surface == wl_surface)
+            wl_surface_commit(wl_surface);
+        wayland_win_data_release(data);
+    }
 
     wl_display_flush(process_wayland.wl_display);
 

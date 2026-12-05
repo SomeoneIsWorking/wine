@@ -55,6 +55,8 @@ static VOID   (WINAPI *pReleaseSRWLockExclusive)(PSRWLOCK);
 static VOID   (WINAPI *pReleaseSRWLockShared)(PSRWLOCK);
 static BOOLEAN (WINAPI *pTryAcquireSRWLockExclusive)(PSRWLOCK);
 static BOOLEAN (WINAPI *pTryAcquireSRWLockShared)(PSRWLOCK);
+static DWORD (WINAPI *pFlsAlloc)(PFLS_CALLBACK_FUNCTION);
+static BOOL (WINAPI *pFlsSetValue)(DWORD, void *);
 
 static DWORD (WINAPI *pQueueUserAPC2)(PAPCFUNC,HANDLE,ULONG_PTR,QUEUE_USER_APC_FLAGS);
 
@@ -401,6 +403,92 @@ static void test_mutex(void)
 
     CloseHandle(params.start_event);
     CloseHandle(params.stop_event);
+}
+
+struct mutex_wait_all_params
+{
+    HANDLE mutex;
+    HANDLE event;
+    HANDLE ready_event;
+    HANDLE done_event;
+    HANDLE stop_event;
+    DWORD ret;
+};
+
+static DWORD WINAPI mutex_wait_all_thread(void *arg)
+{
+    struct mutex_wait_all_params *params = arg;
+    HANDLE objs[2] = {params->mutex, params->event};
+
+    SetEvent(params->ready_event);
+    params->ret = WaitForMultipleObjects(2, objs, TRUE, 5000);
+    SetEvent(params->done_event);
+    WaitForSingleObject(params->stop_event, INFINITE);
+    return 0;
+}
+
+static void test_mutex_wait_all(void)
+{
+    struct mutex_wait_all_params params[2];
+    HANDLE threads[2], mutex, ready, done, stop;
+    DWORD ret;
+    int i;
+
+    /* Nobody owns the mutex when its last handle is closed, but two threads are waiting for it together with an
+     * event each. The first one to get it dies owning it, which must abandon it for the second one. */
+    mutex = CreateMutexA(NULL, FALSE, NULL);
+    ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+    done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    for (i = 0; i < ARRAY_SIZE(params); i++)
+    {
+        params[i].mutex = mutex;
+        params[i].event = CreateEventW(NULL, FALSE, FALSE, NULL);
+        params[i].ready_event = ready;
+        params[i].done_event = done;
+        params[i].stop_event = stop;
+        params[i].ret = 0xdeadbeef;
+        threads[i] = CreateThread(NULL, 0, mutex_wait_all_thread, &params[i], 0, NULL);
+        ok(!!threads[i], "CreateThread failed, error %lu\n", GetLastError());
+        ret = WaitForSingleObject(ready, 1000);
+        ok(!ret, "got %#lx\n", ret);
+    }
+    ret = WaitForSingleObject(done, 100);
+    ok(ret == WAIT_TIMEOUT, "got %#lx\n", ret);
+
+    CloseHandle(mutex);
+    ret = WaitForSingleObject(done, 100);
+    ok(ret == WAIT_TIMEOUT, "got %#lx\n", ret);
+
+    SetEvent(params[0].event);
+    ret = WaitForSingleObject(done, 1000);
+    ok(!ret, "got %#lx\n", ret);
+    ok(params[0].ret == WAIT_OBJECT_0, "got %#lx\n", params[0].ret);
+    /* let it block on the stop event before killing it */
+    ret = WaitForSingleObject(threads[0], 100);
+    ok(ret == WAIT_TIMEOUT, "got %#lx\n", ret);
+
+    TerminateThread(threads[0], 0);
+    ret = WaitForSingleObject(threads[0], 1000);
+    ok(!ret, "got %#lx\n", ret);
+
+    SetEvent(params[1].event);
+    ret = WaitForSingleObject(done, 6000);
+    ok(!ret, "got %#lx\n", ret);
+    ok(params[1].ret == WAIT_ABANDONED_0 || params[1].ret == WAIT_ABANDONED_0 + 1, "got %#lx\n", params[1].ret);
+
+    SetEvent(stop);
+    ret = WaitForSingleObject(threads[1], 1000);
+    ok(!ret, "got %#lx\n", ret);
+
+    for (i = 0; i < ARRAY_SIZE(params); i++)
+    {
+        CloseHandle(threads[i]);
+        CloseHandle(params[i].event);
+    }
+    CloseHandle(ready);
+    CloseHandle(done);
+    CloseHandle(stop);
 }
 
 static void test_slist(void)
@@ -2618,6 +2706,136 @@ static void test_srwlock_base(SRWLOCK *lock)
 
 }
 
+struct srwlock_shutdown_info
+{
+    SRWLOCK lock;
+    HANDLE ready, entered, acquired;
+    unsigned int owner;
+    BOOL shared;
+};
+
+static DWORD WINAPI srwlock_shutdown_thread(void *arg)
+{
+    struct srwlock_shutdown_info *info = arg;
+
+    if (info->owner == 2) pAcquireSRWLockShared(&info->lock);
+    else pAcquireSRWLockExclusive(&info->lock);
+    SetEvent(info->ready);
+    Sleep(INFINITE); /* ExitProcess must terminate the owner while it holds the lock. */
+    return 0;
+}
+
+static void WINAPI srwlock_shutdown_callback(void *arg)
+{
+    struct srwlock_shutdown_info *info = arg;
+
+    SetEvent(info->entered);
+    if (info->shared)
+    {
+        pAcquireSRWLockShared(&info->lock);
+        SetEvent(info->acquired);
+        pReleaseSRWLockShared(&info->lock);
+    }
+    else
+    {
+        pAcquireSRWLockExclusive(&info->lock);
+        SetEvent(info->acquired);
+        pReleaseSRWLockExclusive(&info->lock);
+    }
+}
+
+static void srwlock_shutdown_child(char **argv)
+{
+    struct srwlock_shutdown_info info = {0};
+    DWORD index, ret, exit_code = strtoul(argv[5], NULL, 10);
+    HANDLE thread;
+
+    info.owner = atoi(argv[3]);
+    info.shared = atoi(argv[4]);
+    info.entered = ULongToHandle(strtoul(argv[6], NULL, 16));
+    info.acquired = ULongToHandle(strtoul(argv[7], NULL, 16));
+    pInitializeSRWLock(&info.lock);
+    if (info.owner)
+    {
+        info.ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!info.ready) ExitProcess(200);
+        thread = CreateThread(NULL, 0, srwlock_shutdown_thread, &info, 0, NULL);
+        if (!thread) ExitProcess(201);
+        ret = WaitForSingleObject(info.ready, 5000);
+        if (ret != WAIT_OBJECT_0) ExitProcess(202);
+        CloseHandle(thread);
+        CloseHandle(info.ready);
+    }
+    index = pFlsAlloc(srwlock_shutdown_callback);
+    if (index == FLS_OUT_OF_INDEXES) ExitProcess(203);
+    if (!pFlsSetValue(index, &info)) ExitProcess(204);
+    ExitProcess(exit_code);
+}
+
+static void test_srwlock_shutdown(void)
+{
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+    STARTUPINFOA si = {sizeof(si)};
+    PROCESS_INFORMATION pi;
+    HANDLE entered, acquired;
+    char cmdline[MAX_PATH + 128], **argv;
+    unsigned int owner, shared, i;
+    static const DWORD exit_codes[] = {0, 7};
+    DWORD ret, exit_code;
+    BOOL success, can_acquire;
+
+    if (!pInitializeSRWLock || !pFlsAlloc || !pFlsSetValue)
+    {
+        win_skip("SRW locks or FLS callbacks are not supported.\n");
+        return;
+    }
+
+    winetest_get_mainargs(&argv);
+    entered = CreateEventW(&sa, TRUE, FALSE, NULL);
+    acquired = CreateEventW(&sa, TRUE, FALSE, NULL);
+    ok(entered && acquired, "CreateEvent failed, error %lu.\n", GetLastError());
+    if (!entered || !acquired) goto done;
+
+    for (owner = 0; owner < 3; ++owner)
+    for (shared = 0; shared < 2; ++shared)
+    for (i = 0; i < ARRAY_SIZE(exit_codes); ++i)
+    {
+        winetest_push_context("owner %u, shared %u, exit %lu", owner, shared, exit_codes[i]);
+        ResetEvent(entered);
+        ResetEvent(acquired);
+        sprintf(cmdline, "\"%s\" sync srwlock_shutdown %u %u %lu %lx %lx", argv[0],
+                owner, shared, exit_codes[i], HandleToULong(entered), HandleToULong(acquired));
+        success = CreateProcessA(argv[0], cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+        ok(success, "CreateProcess failed, error %lu.\n", GetLastError());
+        if (success)
+        {
+            ret = WaitForSingleObject(pi.hProcess, 10000);
+            ok(ret == WAIT_OBJECT_0, "Child did not exit, wait returned %#lx.\n", ret);
+            if (ret != WAIT_OBJECT_0)
+            {
+                TerminateProcess(pi.hProcess, 205);
+                WaitForSingleObject(pi.hProcess, 5000);
+            }
+            success = GetExitCodeProcess(pi.hProcess, &exit_code);
+            ok(success, "GetExitCodeProcess failed, error %lu.\n", GetLastError());
+            if (success) ok(exit_code == exit_codes[i], "Unexpected exit code %lu.\n", exit_code);
+            ret = WaitForSingleObject(entered, 0);
+            ok(ret == WAIT_OBJECT_0, "Shutdown callback did not run, wait returned %#lx.\n", ret);
+            can_acquire = !owner || (owner == 2 && shared);
+            ret = WaitForSingleObject(acquired, 0);
+            ok(ret == (can_acquire ? WAIT_OBJECT_0 : WAIT_TIMEOUT),
+                    "Unexpected lock acquisition, wait returned %#lx.\n", ret);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        winetest_pop_context();
+    }
+
+done:
+    if (entered) CloseHandle(entered);
+    if (acquired) CloseHandle(acquired);
+}
+
 static SRWLOCK srwlock_example;
 static LONG srwlock_protected_value = 0;
 static LONG srwlock_example_errors = 0, srwlock_inside = 0, srwlock_cnt = 0;
@@ -3385,6 +3603,8 @@ START_TEST(sync)
     pReleaseSRWLockShared = (void *)GetProcAddress(hdll, "ReleaseSRWLockShared");
     pTryAcquireSRWLockExclusive = (void *)GetProcAddress(hdll, "TryAcquireSRWLockExclusive");
     pTryAcquireSRWLockShared = (void *)GetProcAddress(hdll, "TryAcquireSRWLockShared");
+    pFlsAlloc = (void *)GetProcAddress(hdll, "FlsAlloc");
+    pFlsSetValue = (void *)GetProcAddress(hdll, "FlsSetValue");
     pQueueUserAPC2 = (void *)GetProcAddress(hdll, "QueueUserAPC2");
     pInitializeSynchronizationBarrier = (void *)GetProcAddress(hdll, "InitializeSynchronizationBarrier");
     pDeleteSynchronizationBarrier = (void *)GetProcAddress(hdll, "DeleteSynchronizationBarrier");
@@ -3405,6 +3625,8 @@ START_TEST(sync)
         {
             for (;;) SleepEx(INFINITE, TRUE);
         }
+        if (argc == 8 && !strcmp(argv[2], "srwlock_shutdown"))
+            srwlock_shutdown_child(argv);
         return;
     }
 
@@ -3414,6 +3636,7 @@ START_TEST(sync)
     test_signalandwait();
     test_temporary_objects();
     test_mutex();
+    test_mutex_wait_all();
     test_slist();
     test_event();
     test_semaphore();
@@ -3433,6 +3656,7 @@ START_TEST(sync)
     test_srwlock_base(&unaligned_srwlock.lock);
 #endif
     test_srwlock_example();
+    test_srwlock_shutdown();
     test_alertable_wait();
     test_apc_deadlock();
     test_crit_section();

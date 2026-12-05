@@ -542,9 +542,14 @@ struct inproc_sync
     unsigned int   access;    /* handle access rights */
     unsigned short type;      /* enum inproc_sync_type as short to save space */
     unsigned short closed;    /* fd has been closed but sync is still referenced */
+    unsigned int   serial;    /* id of this cache entry for keep_inproc_sync, 0 if none */
 };
 
-#define INPROC_SYNC_CACHE_BLOCK_SIZE  (65536 / sizeof(struct inproc_sync))
+static LONG next_inproc_sync_serial;
+
+/* a cache block is 64K, a multiple of any host page size; the entries need not fill it */
+#define INPROC_SYNC_CACHE_BLOCK_BYTES 65536
+#define INPROC_SYNC_CACHE_BLOCK_SIZE  (INPROC_SYNC_CACHE_BLOCK_BYTES / sizeof(struct inproc_sync))
 #define INPROC_SYNC_CACHE_ENTRIES     128
 
 static struct inproc_sync *inproc_sync_cache[INPROC_SYNC_CACHE_ENTRIES];
@@ -582,8 +587,8 @@ static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync 
         if (!entry) inproc_sync_cache[0] = inproc_sync_cache_initial_block;
         else
         {
-            static const size_t size = INPROC_SYNC_CACHE_BLOCK_SIZE * sizeof(struct inproc_sync);
-            void *ptr = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
+            /* map the whole block: mmap() needs whole pages, and the entries don't fill it exactly */
+            void *ptr = anon_mmap_alloc( INPROC_SYNC_CACHE_BLOCK_BYTES, PROT_READ | PROT_WRITE );
             if (ptr == MAP_FAILED) return sync;
             inproc_sync_cache[entry] = ptr;
         }
@@ -604,6 +609,7 @@ static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync 
     cache->access = sync->access;
     cache->type = sync->type;
     cache->closed = sync->closed;
+    while (!(cache->serial = InterlockedIncrement( &next_inproc_sync_serial ))) ;
     /* Make sure we set the other members before the refcount; this store needs
      * release semantics [paired with the load in get_cached_inproc_sync()].
      * Set the refcount to 2 (one for the handle, one for the caller). */
@@ -628,15 +634,30 @@ static inline LONG interlocked_inc_if_nonzero( LONG *dest )
     return val;
 }
 
+static void release_kept_inproc_sync( unsigned int serial )
+{
+    SERVER_START_REQ( release_kept_inproc_sync )
+    {
+        req->serial = serial;
+        wine_server_call( req );
+    }
+    SERVER_END_REQ;
+}
+
 static void release_inproc_sync( struct inproc_sync *sync )
 {
-    /* save the fd now; as soon as the refcount hits 0 we cannot
+    /* save the fd and serial now; as soon as the refcount hits 0 we cannot
      * access the cache anymore */
     int fd = sync->fd;
+    unsigned int serial = sync->serial;
     LONG ref = InterlockedDecrement( &sync->refcount );
 
     assert( ref >= 0 );
-    if (!ref) close( fd );
+    if (ref) return;
+    close( fd );
+    /* The handle was closed while the object was in use, and close_inproc_sync()
+     * had the server keep the object under this serial: let it go now. */
+    if (serial) release_kept_inproc_sync( serial );
 }
 
 static struct inproc_sync *get_cached_inproc_sync( HANDLE handle )
@@ -682,6 +703,7 @@ static NTSTATUS get_server_inproc_sync( HANDLE handle, struct inproc_sync *sync 
             sync->access = reply->access;
             sync->type = reply->type;
             sync->closed = 0;
+            sync->serial = 0;
         }
     }
     SERVER_END_REQ;
@@ -760,6 +782,20 @@ extern NTSTATUS check_signal_access( struct inproc_sync *sync )
     return STATUS_OBJECT_TYPE_MISMATCH;
 }
 
+static NTSTATUS keep_inproc_sync( HANDLE handle, unsigned int serial )
+{
+    NTSTATUS ret;
+
+    SERVER_START_REQ( keep_inproc_sync )
+    {
+        req->handle = wine_server_obj_handle( handle );
+        req->serial = serial;
+        ret = wine_server_call( req );
+    }
+    SERVER_END_REQ;
+    return ret;
+}
+
 /* caller must hold fd_cache_mutex */
 void close_inproc_sync( HANDLE handle )
 {
@@ -774,6 +810,14 @@ void close_inproc_sync( HANDLE handle )
     if ((cache = get_cached_inproc_sync( handle )))
     {
         cache->closed = 1;
+        /* One reference is the handle's and one is ours; any other belongs to a
+         * thread in the middle of an operation, typically a wait, which can still
+         * acquire a mutex through the fd. The server must then still know the
+         * mutex to abandon it if that thread dies, so have it keep the mutex under
+         * this entry's serial until the last user releases the entry. */
+        if (cache->type != INPROC_SYNC_MUTEX || InterlockedCompareExchange( &cache->refcount, 0, 0 ) <= 2
+            || keep_inproc_sync( handle, cache->serial ))
+            cache->serial = 0;
         /* once for the reference we just grabbed, and once for the handle */
         release_inproc_sync( cache );
         release_inproc_sync( cache );
@@ -2472,16 +2516,31 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
     {
         for (;;) select( 0, NULL, NULL, NULL, NULL );
     }
+    else if (timeout->QuadPart < 0)
+    {
+        timeout_t when = -timeout->QuadPart, diff;
+        LARGE_INTEGER now;
+
+        NtQueryPerformanceCounter( &now, NULL );
+        when += now.QuadPart;
+
+        NtYieldExecution();
+
+        for (;;)
+        {
+            struct timeval tv;
+            NtQueryPerformanceCounter( &now, NULL );
+            diff = (when - now.QuadPart + 9) / 10;
+            if (diff <= 0) break;
+            tv.tv_sec = diff / 1000000;
+            tv.tv_usec = diff % 1000000;
+            if (select( 0, NULL, NULL, NULL, &tv ) != -1) break;
+        }
+    }
     else
     {
+        timeout_t when = timeout->QuadPart, diff;
         LARGE_INTEGER now;
-        timeout_t when, diff;
-
-        if ((when = timeout->QuadPart) < 0)
-        {
-            NtQuerySystemTime( &now );
-            when = now.QuadPart - when;
-        }
 
         /* Note that we yield after establishing the desired timeout, but
            we only care about the result of the yield for zero timeouts */
@@ -2521,22 +2580,9 @@ NTSTATUS WINAPI NtQuerySystemTime( LARGE_INTEGER *time )
 {
 #ifdef HAVE_CLOCK_GETTIME
     struct timespec ts;
-    static clockid_t clock_id = CLOCK_MONOTONIC; /* placeholder */
 
-    if (clock_id == CLOCK_MONOTONIC)
-    {
-#ifdef CLOCK_REALTIME_COARSE
-        struct timespec res;
-
-        /* Use CLOCK_REALTIME_COARSE if it has 1 ms or better resolution */
-        if (!clock_getres( CLOCK_REALTIME_COARSE, &res ) && res.tv_sec == 0 && res.tv_nsec <= 1000000)
-            clock_id = CLOCK_REALTIME_COARSE;
-        else
-#endif /* CLOCK_REALTIME_COARSE */
-            clock_id = CLOCK_REALTIME;
-    }
-
-    if (!clock_gettime( clock_id, &ts ))
+    /* CLOCK_REALTIME_COARSE has precision issues */
+    if (!clock_gettime( CLOCK_REALTIME, &ts ))
     {
         time->QuadPart = ticks_from_time_t( ts.tv_sec ) + (ts.tv_nsec + 50) / 100;
     }

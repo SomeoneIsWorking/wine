@@ -85,6 +85,7 @@ WINE_DECLARE_DEBUG_CHANNEL(threadname);
 pthread_key_t teb_key = 0;
 
 static LONG nb_threads = 1;
+static TEB *killed_threads;  /* killed threads whose TEB and stacks are still to be freed */
 
 static inline int get_unix_exit_code( NTSTATUS status )
 {
@@ -1147,6 +1148,40 @@ static void start_thread( TEB *teb )
 
 
 /***********************************************************************
+ *           free_killed_threads
+ *
+ * Free the TEB and stacks of the threads that abort_thread() queued.
+ */
+static void free_killed_threads(void)
+{
+    TEB *teb = InterlockedExchangePointer( (void **)&killed_threads, NULL );
+
+    while (teb)
+    {
+        struct ntdll_thread_data *thread_data = (struct ntdll_thread_data *)&teb->GdiTebBatch;
+        TEB *next = thread_data->next_killed;
+
+#ifdef __GLIBC__
+        /* A thread killed in a unix call may hold a library lock and not have
+         * finished exiting yet. Don't wait for it: queue it for a later pass. */
+        if (pthread_tryjoin_np( thread_data->pthread_id, NULL ) == EBUSY)
+        {
+            do thread_data->next_killed = killed_threads;
+            while (InterlockedCompareExchangePointer( (void **)&killed_threads, teb,
+                                                      thread_data->next_killed ) != thread_data->next_killed);
+            teb = next;
+            continue;
+        }
+#else
+        pthread_join( thread_data->pthread_id, NULL );
+#endif
+        virtual_free_teb( teb );
+        teb = next;
+    }
+}
+
+
+/***********************************************************************
  *           get_machine_context_size
  */
 static SIZE_T get_machine_context_size( USHORT machine )
@@ -1432,6 +1467,8 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
 
     pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
 
+    free_killed_threads();
+
     if ((status = virtual_alloc_teb( &teb ))) goto done;
 
     if ((status = init_thread_stack( teb, get_zero_bits_limit( zero_bits ), stack_reserve, stack_commit )))
@@ -1483,14 +1520,152 @@ done:
 
 
 /***********************************************************************
+ *           start_system_thread
+ *
+ * Startup routine for a thread that runs entirely on the Unix side.
+ */
+static void start_system_thread( TEB *teb )
+{
+    struct ntdll_thread_data *thread_data = (struct ntdll_thread_data *)&teb->GdiTebBatch;
+    BOOL suspend;
+
+    thread_data->syscall_table = KeServiceDescriptorTable;
+    thread_data->syscall_trace = TRACE_ON(syscall);
+    thread_data->pthread_id = pthread_self();
+    thread_data->system_thread = TRUE;
+    pthread_setspecific( teb_key, teb );
+    server_init_thread( NULL, &suspend );
+    pthread_sigmask( SIG_UNBLOCK, &server_block_set, NULL );
+    thread_data->start( thread_data->param );
+    PsTerminateSystemThread( 0 );
+}
+
+
+/***********************************************************************
+ *              PsCreateSystemThread   (ntdll.so)
+ */
+NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+                                      HANDLE process, CLIENT_ID *id, PRTL_THREAD_START_ROUTINE start, void *param )
+{
+    sigset_t sigset;
+    pthread_t pthread_id;
+    pthread_attr_t pthread_attr;
+    data_size_t len;
+    struct object_attributes *objattr;
+    struct ntdll_thread_data *thread_data;
+    INITIAL_TEB stack;
+    DWORD tid = 0;
+    int request_pipe[2];
+    TEB *teb;
+    unsigned int status;
+
+    if ((status = alloc_object_attributes( attr, &objattr, &len ))) return status;
+
+    if (server_pipe( request_pipe ) == -1)
+    {
+        free( objattr );
+        return STATUS_TOO_MANY_OPENED_FILES;
+    }
+    wine_server_send_fd( request_pipe[0] );
+
+    if (!access) access = THREAD_ALL_ACCESS;
+
+    SERVER_START_REQ( new_thread )
+    {
+        req->process    = wine_server_obj_handle( NtCurrentProcess() );
+        req->access     = access;
+        req->flags      = THREAD_CREATE_FLAGS_BYPASS_PROCESS_FREEZE;
+        req->request_fd = request_pipe[0];
+        req->is_system  = 1;
+        wine_server_add_data( req, objattr, len );
+        if (!(status = wine_server_call( req )))
+        {
+            *handle = wine_server_ptr_handle( reply->handle );
+            tid = reply->tid;
+        }
+        close( request_pipe[0] );
+    }
+    SERVER_END_REQ;
+
+    free( objattr );
+    if (status)
+    {
+        close( request_pipe[1] );
+        return status;
+    }
+
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
+
+    if ((status = virtual_alloc_teb( &teb ))) goto done;
+
+    /* kernel stack only, system threads never run PE code */
+    if ((status = virtual_alloc_thread_stack( &stack, limit_4g, 0, kernel_stack_size, kernel_stack_size, FALSE )))
+    {
+        virtual_free_teb( teb );
+        goto done;
+    }
+
+    set_thread_id( teb, GetCurrentProcessId(), tid );
+
+    thread_data = (struct ntdll_thread_data *)&teb->GdiTebBatch;
+    thread_data->request_fd   = request_pipe[1];
+    thread_data->kernel_stack = stack.DeallocationStack;
+    thread_data->start = start;
+    thread_data->param = param;
+
+    pthread_attr_init( &pthread_attr );
+    pthread_attr_setstack( &pthread_attr, thread_data->kernel_stack, kernel_stack_size );
+    pthread_attr_setguardsize( &pthread_attr, 0 );
+    pthread_attr_setscope( &pthread_attr, PTHREAD_SCOPE_SYSTEM ); /* force creating a kernel thread */
+    InterlockedIncrement( &nb_threads );
+    if (pthread_create( &pthread_id, &pthread_attr, (void * (*)(void *))start_system_thread, teb ))
+    {
+        InterlockedDecrement( &nb_threads );
+        virtual_free_teb( teb );
+        status = STATUS_NO_MEMORY;
+    }
+    pthread_attr_destroy( &pthread_attr );
+
+done:
+    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+    if (status)
+    {
+        NtClose( *handle );
+        close( request_pipe[1] );
+        return status;
+    }
+    if (id)
+    {
+        id->UniqueProcess = ULongToHandle( GetCurrentProcessId() );
+        id->UniqueThread  = ULongToHandle( tid );
+    }
+    return status;
+}
+
+
+/***********************************************************************
  *           abort_thread
  */
 void abort_thread( int status )
 {
+    struct ntdll_thread_data *thread_data = ntdll_get_thread_data();
+
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
     if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
+
+    /* A killed thread cannot free its own stacks, and it may hold a lock here: leave them
+     * to the next thread that is created or exits. */
+    if (thread_data->pthread_id)
+    {
+        do thread_data->next_killed = killed_threads;
+        while (InterlockedCompareExchangePointer( (void **)&killed_threads, NtCurrentTeb(),
+                                                  thread_data->next_killed ) != thread_data->next_killed);
+    }
     pthread_exit_wrapper( status );
 }
+
+
+extern void delete_eac_wine_pid(void);
 
 
 /***********************************************************************
@@ -1498,6 +1673,7 @@ void abort_thread( int status )
  */
 void abort_process( int status )
 {
+    delete_eac_wine_pid();
     _exit( get_unix_exit_code( status ));
 }
 
@@ -1513,6 +1689,8 @@ static DECLSPEC_NORETURN void exit_thread( int status )
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
 
     if (InterlockedDecrement( &nb_threads ) <= 0) exit_process( status );
+
+    free_killed_threads();
 
     if ((teb = InterlockedExchangePointer( &prev_teb, NtCurrentTeb() )))
     {
@@ -1780,6 +1958,15 @@ NTSTATUS WINAPI NtTerminateThread( HANDLE handle, LONG exit_code )
         exit_thread( exit_code );
     }
     return ret;
+}
+
+
+/******************************************************************************
+ *              PsTerminateSystemThread  (ntdll.so)
+ */
+NTSTATUS WINAPI PsTerminateSystemThread( NTSTATUS exit_code )
+{
+    for (;;) exit_thread( exit_code );
 }
 
 

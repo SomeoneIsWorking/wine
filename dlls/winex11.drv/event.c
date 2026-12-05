@@ -336,6 +336,18 @@ static void wait_grab_pointer( Display *display )
                          None, None, CurrentTime ) != GrabSuccess)
     {
         LARGE_INTEGER timeout = {.QuadPart = -10 * (ULONGLONG)10000};
+
+        /* The grab can be held by another thread of this process which is
+         * waiting for us to process a sent message, in which case it will
+         * never be released. Stop waiting so that the message can be
+         * processed. Nested driver events are not processed while we are
+         * handling an event, so checking the queue doesn't recurse here. */
+        if (HIWORD( NtUserGetQueueStatus( QS_SENDMESSAGE ) ))
+        {
+            WARN( "sent message pending, not waiting for pointer grab\n" );
+            break;
+        }
+
         NtDelayExecution( FALSE, &timeout );
     }
 
@@ -1497,6 +1509,10 @@ static BOOL X11DRV_PropertyNotify( HWND hwnd, XEvent *xev )
     if (event->atom == x11drv_atom(_NET_SUPPORTED)) handle_net_supported_notify( event );
     if (event->atom == x11drv_atom(_NET_ACTIVE_WINDOW)) handle_net_active_window( event );
     if (event->atom == x11drv_atom(_NET_SUPPORTING_WM_CHECK)) handle_net_supporting_wm_check_notify( event );
+    if (event->atom == x11drv_atom(GAMESCOPE_HDR_OUTPUT_FEEDBACK) &&
+        event->window == DefaultRootWindow(event->display) && hwnd == NtUserGetDesktopWindow() &&
+        NtUserGetWindowThread( hwnd, NULL ) == GetCurrentThreadId())
+        NtUserCallNoParam( NtUserCallNoParam_DisplayModeChanged );
 
     return TRUE;
 }
