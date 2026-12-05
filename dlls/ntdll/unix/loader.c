@@ -38,7 +38,9 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __GLIBC__
 #include <malloc.h>
+#endif
 #include <dlfcn.h>
 #ifdef HAVE_PWD_H
 # include <pwd.h>
@@ -2526,7 +2528,9 @@ static void start_main_thread(void)
     set_thread_teb( teb );
 #endif
 
+#ifdef __GLIBC__
     mallopt( M_PERTURB, 0xff );
+#endif
     init_startup_info();
     patch_redundant_packed_split_lock();
     *(ULONG_PTR *)&peb->CloudFileFlags = get_image_address();
@@ -2536,7 +2540,9 @@ static void start_main_thread(void)
     load_ntdll();
     load_wow64_ntdll( main_image_info.Machine );
     load_apiset_dll();
+#ifdef __GLIBC__
     mallopt( M_PERTURB, 0 );
+#endif
     server_init_process_done();
 }
 

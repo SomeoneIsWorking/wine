@@ -8,6 +8,7 @@
 #ifndef __LINUX_NTSYNC_H
 #define __LINUX_NTSYNC_H
 
+#ifdef __linux__
 #include <linux/types.h>
 
 struct ntsync_sem_args {
@@ -57,3 +58,4 @@ struct ntsync_wait_args {
 #define NTSYNC_IOC_EVENT_READ		_IOR ('N', 0x8d, struct ntsync_event_args)
 
 #endif
+#endif /* __linux__ */

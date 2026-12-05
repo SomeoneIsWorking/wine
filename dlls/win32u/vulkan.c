@@ -933,7 +933,14 @@ signal_op_complete:
 
 static void *signaller_worker( void *arg )
 {
+#ifdef __APPLE__
+    uint64_t tid64 = 0;
+    int unix_tid;
+    pthread_threadid_np( NULL, &tid64 );
+    unix_tid = (int)tid64;
+#else
     int unix_tid = gettid();
+#endif
     struct vulkan_device *device = arg;
     struct semaphore *sem;
     VkSemaphoreWaitInfo wait_info = { 0 };

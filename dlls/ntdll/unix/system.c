@@ -1898,6 +1898,18 @@ static NTSTATUS create_logical_proc_info(void)
 }
 #endif
 
+#ifndef linux
+/* WINE_CPU_TOPOLOGY's performance-core hints read Linux sysfs; elsewhere there are none. */
+static BOOL sysfs_parse_bitmap(const char *filename, ULONG_PTR *mask)
+{
+    return FALSE;
+}
+
+static void fill_performance_core_info(void)
+{
+}
+#endif
+
 #ifdef linux
 
 static double tsc_from_jiffies[MAXIMUM_PROCESSORS];

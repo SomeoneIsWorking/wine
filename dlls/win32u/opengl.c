@@ -1711,6 +1711,30 @@ static void init_egl_platforms( struct opengl_funcs *funcs, const struct opengl_
 
 #else /* SONAME_LIBEGL */
 
+/* Without EGL (macOS) the fullscreen-hack framebuffer surface is never used. */
+struct framebuffer_surface
+{
+    struct opengl_drawable base;
+    struct opengl_drawable *target;
+};
+
+static struct framebuffer_surface *framebuffer_from_opengl_drawable( struct opengl_drawable *base )
+{
+    return CONTAINING_RECORD( base, struct framebuffer_surface, base );
+}
+
+static const struct opengl_drawable_funcs framebuffer_surface_funcs;
+
+static struct opengl_drawable *framebuffer_surface_create( int format, struct client_surface *client, struct opengl_drawable *target )
+{
+    return NULL;
+}
+
+static BOOL needs_framebuffer_surface( HWND hwnd )
+{
+    return FALSE;
+}
+
 static BOOL egl_init( const struct opengl_driver_funcs **driver_funcs )
 {
     WARN( "EGL support not compiled in!\n" );
