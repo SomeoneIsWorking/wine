@@ -2498,6 +2498,9 @@ static CVReturn WineDisplayLinkCallback(CVDisplayLinkRef displayLink, const CVTi
         // If a window is sized to completely cover a screen, then it's in
         // full-screen mode.  In that case, we don't allow NSWindow to constrain
         // it.
+        // Embedded, the window is never seen where it sits, and a constrained frame would move the
+        // Win32 window (below the menu bar).
+        if (macdrv_embed_active()) return frameRect;
         NSArray* screens = [NSScreen screens];
         NSRect contentRect = [self contentRectForFrameRect:frameRect];
         if (!screen_covered_by_rect(contentRect, screens) &&
