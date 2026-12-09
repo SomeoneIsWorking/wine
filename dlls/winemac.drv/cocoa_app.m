@@ -2614,7 +2614,11 @@ int macdrv_clip_cursor(CGRect r)
     __block int ret;
 
     /* held: clipping would detach the user's own pointer (embedded, openSU sends relative motion instead) */
-    if (macdrv_hold_background()) return TRUE;
+    if (macdrv_hold_background())
+    {
+        OnMainThread(^{ macdrv_embed_clip_cursor(r); });
+        return TRUE;
+    }
 
     OnMainThread(^{
         WineApplicationController* controller = [WineApplicationController sharedController];

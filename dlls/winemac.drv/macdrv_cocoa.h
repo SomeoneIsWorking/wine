@@ -224,6 +224,7 @@ extern int macdrv_embed_dump_opengl(macdrv_opengl_context c, const char *path, c
 extern int macdrv_embed_get_screen(int *width, int *height);
 extern int macdrv_embed_get_cursor(CGPoint *pos);
 extern int macdrv_embed_set_cursor(CGPoint pos);
+extern int macdrv_embed_clip_cursor(CGRect rect);
 extern void macdrv_embed_cursor_hidden(int hidden);
 
 

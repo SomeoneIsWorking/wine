@@ -4537,7 +4537,10 @@ static long embed_next_z;
 static void *embed_focus_hwnd;
 static BOOL embed_has_focus;
 static int embed_buttons;
-static CGPoint embed_cursor;                  /* last pointer position from openSU, Wine coords */
+static CGPoint embed_cursor;                  /* Wine's cursor position, Wine coords */
+static CGRect embed_clip = {{0, 0}, {0, 0}};  /* the game's ClipCursor rect, empty when not clipped */
+static BOOL embed_hidden, embed_warped;       /* cursor hidden; the game moved it while hidden */
+static double embed_rel_x, embed_rel_y;       /* relative motion not yet posted, pixels */
 static int embed_screen_w, embed_screen_h;
 static double embed_screen_scale;
 static pthread_mutex_t embed_screen_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -4628,7 +4631,31 @@ int macdrv_embed_set_cursor(CGPoint pos)
 {
     if (!macdrv_embed_active()) return FALSE;
     embed_cursor = pos;
+    if (embed_hidden) embed_warped = TRUE;
     return TRUE;
+}
+
+/* Main thread. The game's ClipCursor rect in Wine coords, or an infinite one to release it. */
+int macdrv_embed_clip_cursor(CGRect rect)
+{
+    CGRect screen;
+
+    if (!macdrv_embed_active()) return FALSE;
+    pthread_mutex_lock(&embed_screen_lock);
+    screen = CGRectMake(0, 0, embed_screen_w, embed_screen_h);
+    pthread_mutex_unlock(&embed_screen_lock);
+    if (CGRectIsInfinite(rect) || CGRectContainsRect(rect, screen))
+        embed_clip = CGRectZero;
+    else
+        embed_clip = rect;
+    return TRUE;
+}
+
+/* Captured as native winemac sends relative motion: the cursor is clipped, or a hidden cursor is
+   moved by the game (mouselook). Then openSU's relative motion moves it, else its position does. */
+static BOOL embed_captured(void)
+{
+    return !CGRectIsEmpty(embed_clip) || (embed_hidden && embed_warped);
 }
 
 static void embed_send(NSDictionary *message)
@@ -4754,7 +4781,9 @@ static void embed_handle_message(NSDictionary *msg)
         if (!(window = embed_window_for_hwnd((void*)(uintptr_t)[d[@"window"] unsignedLongLongValue]))) return;
         content = embed_wine_content_rect(window);
         pt = CGPointMake(floor(NSMinX(content) + [d[@"x"] doubleValue]), floor(NSMinY(content) + [d[@"y"] doubleValue]));
-        if (!CGPointEqualToPoint(pt, embed_cursor))
+        if (embed_captured())
+            pt = embed_cursor;
+        else if (!CGPointEqualToPoint(pt, embed_cursor))
         {
             embed_cursor = pt;
             event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, window);
@@ -4811,10 +4840,32 @@ static void embed_handle_message(NSDictionary *msg)
     }
     else if ([(d = msg[@"relative"]) isKindOfClass:[NSDictionary class]])
     {
+        int dx, dy;
+
+        if (!embed_captured())
+        {
+            embed_rel_x = embed_rel_y = 0;
+            return;
+        }
         if (!(window = embed_key_window())) return;
+        /* game-window points, as "mouse"; the fraction carries to the next move */
+        embed_rel_x += [d[@"dx"] doubleValue];
+        embed_rel_y += [d[@"dy"] doubleValue];
+        dx = (int)embed_rel_x;
+        dy = (int)embed_rel_y;
+        embed_rel_x -= dx;
+        embed_rel_y -= dy;
+        if (!dx && !dy) return;
+        embed_cursor.x += dx;
+        embed_cursor.y += dy;
+        if (!CGRectIsEmpty(embed_clip))
+        {
+            embed_cursor.x = MIN(MAX(embed_cursor.x, CGRectGetMinX(embed_clip)), CGRectGetMaxX(embed_clip) - 1);
+            embed_cursor.y = MIN(MAX(embed_cursor.y, CGRectGetMinY(embed_clip)), CGRectGetMaxY(embed_clip) - 1);
+        }
         event = macdrv_create_event(MOUSE_MOVED_RELATIVE, window);
-        event->mouse_moved.x = [d[@"dx"] intValue];
-        event->mouse_moved.y = [d[@"dy"] intValue];
+        event->mouse_moved.x = dx;
+        event->mouse_moved.y = dy;
         event->mouse_moved.drag = embed_buttons != 0;
         event->mouse_moved.time_ms = embed_now_ms();
         [window.queue postEvent:event];
@@ -5034,7 +5085,10 @@ static void embed_dump_layers(CALayer *layer, int depth)
 void macdrv_embed_cursor_hidden(int hidden)
 {
     static int last = -1;
-    if (!macdrv_embed_active() || embed_fd < 0 || hidden == last) return;
+    if (!macdrv_embed_active()) return;
+    embed_hidden = hidden != 0;
+    if (!hidden) embed_warped = FALSE;
+    if (embed_fd < 0 || hidden == last) return;
     last = hidden;
     embed_send(@{ @"cursor": hidden ? @"hidden" : @"shown" });
 }
