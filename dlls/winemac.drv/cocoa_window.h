@@ -84,6 +84,14 @@
     BOOL fakingClose;
 
     CAShapeLayer* contentViewMaskLayer;
+
+    BOOL presented;
+    NSUInteger wineStyleMask;
+    BOOL wineShadow;
+    NSRect wineRect;        /* the content rect Wine last set, top-down Mac coordinates */
+    NSRect pictureRect;     /* where in it the game's picture is, the same coordinates */
+    NSSize presentedSize;   /* the size the game sees its window at, which the frame's shape follows */
+    NSSize fittedSize;      /* the presentedSize the frame was last fitted for */
 }
 
 @property (retain, readonly, nonatomic) WineEventQueue* queue;
@@ -94,6 +102,8 @@
 @property (readonly, getter=isFullscreen, nonatomic) BOOL fullscreen;
 @property (readonly, getter=isFakingClose, nonatomic) BOOL fakingClose;
 @property (readonly, nonatomic) NSRect wine_fractionalFrame;
+@property (readonly, nonatomic) BOOL presented;
+@property (readonly, nonatomic) NSRect pictureRect;
 
 /* Whether this window, when ordered in and not miniaturized, would appear to
    the user on-screen. That means it has a non-zero size and is not empty-
@@ -107,6 +117,9 @@
     - (void) postBroughtForwardEvent;
 
     - (WineWindow*) ancestorWineWindow;
+
+    - (CGPoint) winePointForMacPoint:(CGPoint)pt;
+    - (CGPoint) macPointForWinePoint:(CGPoint)pt;
 
     - (void) updateForCursorClipping;
 

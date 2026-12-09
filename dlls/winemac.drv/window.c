@@ -38,6 +38,7 @@
 #include "wine/server.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
+WINE_DECLARE_DEBUG_CHANNEL(present);
 
 
 static pthread_mutex_t win_data_mutex;
@@ -96,6 +97,30 @@ static struct macdrv_window_features get_cocoa_window_features(struct macdrv_win
     if (EqualRect(&data->rects.window, &data->rects.visible)) return wf;
 
     return get_window_features_for_style(style, ex_style, data->shaped);
+}
+
+
+/***********************************************************************
+ *              present_window
+ *
+ * Outside Painted Wall, a full-screen top-level window with no title bar (win32u's
+ * WINE_SWP_FULLSCREEN: it covers a monitor, in the monitor's real coordinates when the display
+ * mode is emulated) is shown as an ordinary titled, resizable Mac window shaped like the window the
+ * game sees, its picture scaled to that window.
+ */
+static void present_window(struct macdrv_win_data *data, DWORD style, DWORD ex_style)
+{
+    RECT rect = {0};
+    CGRect picture;
+    BOOL presented = !macdrv_embed_active() && data->fullscreen && !data->minimized && (style & WS_VISIBLE) &&
+                     !get_cocoa_window_features(data, style, ex_style).title_bar &&
+                     !NtUserGetWindowRelative(data->hwnd, GW_OWNER);
+
+    if (presented) NtUserGetWindowRect(data->hwnd, &rect, 0);
+    /* win32u letterboxes the game's picture inside the visible rect: that's its window rect */
+    picture = cgrect_mac_from_win(cgrect_from_rect(data->rects.window));
+    macdrv_set_cocoa_window_presented(data->cocoa_window, presented,
+                                      CGSizeMake(rect.right - rect.left, rect.bottom - rect.top), picture);
 }
 
 
@@ -256,6 +281,7 @@ static void set_cocoa_window_properties(struct macdrv_win_data *data)
 
     wf = get_cocoa_window_features(data, style, ex_style);
     macdrv_set_cocoa_window_features(data->cocoa_window, &wf);
+    present_window(data, style, ex_style);
 
     get_cocoa_window_state(data, style, ex_style, &state);
     macdrv_set_cocoa_window_state(data->cocoa_window, &state);
@@ -762,7 +788,18 @@ static void sync_window_position(struct macdrv_win_data *data, UINT swp_flags, c
         if (frame.size.width < 1 || frame.size.height < 1)
             frame.size.width = frame.size.height = 1;
 
+        present_window(data, NtUserGetWindowLongW(data->hwnd, GWL_STYLE), NtUserGetWindowLongW(data->hwnd, GWL_EXSTYLE));
         macdrv_set_cocoa_window_frame(data->cocoa_window, &frame);
+        if (data->fullscreen && TRACE_ON(present))
+        {
+            CGRect shown;
+            RECT rect;
+
+            macdrv_get_cocoa_window_frame(data->cocoa_window, &shown);
+            NtUserGetWindowRect(data->hwnd, &rect, 0);
+            TRACE_(present)("%p game %s wine %s shown %s\n", data->hwnd, wine_dbgstr_rect(&rect),
+                            wine_dbgstr_rect(&data->rects.visible), wine_dbgstr_cgrect(shown));
+        }
     }
 
     if (old_rects &&
@@ -1121,6 +1158,13 @@ static void macdrv_client_surface_update(struct client_surface *client)
     OffsetRect(&rect, data->rects.client.left - data->rects.visible.left, data->rects.client.top - data->rects.visible.top);
     macdrv_set_view_frame(surface->cocoa_view, cgrect_from_rect(rect));
     macdrv_set_view_superview(surface->cocoa_view, toplevel == hwnd ? NULL : data->client_view, data->cocoa_window, NULL, NULL);
+    if (data->fullscreen && TRACE_ON(present))
+    {
+        CGRect shown;
+        macdrv_get_view_shown_rect(surface->cocoa_view, &shown);
+        TRACE_(present)("%p client view %s shown in its window at %s\n", hwnd, wine_dbgstr_rect(&rect),
+                        wine_dbgstr_cgrect(shown));
+    }
     release_win_data(data);
 }
 
@@ -1598,7 +1642,7 @@ BOOL macdrv_GetWindowStyleMasks(HWND hwnd, UINT style, UINT ex_style, UINT *styl
 void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                              const struct window_rects *new_rects, struct window_surface *surface)
 {
-    BOOL fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
+    BOOL fullscreen = (swp_flags & WINE_SWP_FULLSCREEN) != 0, was_fullscreen;
     struct macdrv_thread_data *thread_data;
     struct macdrv_win_data *data;
     unsigned int new_style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
@@ -1610,6 +1654,8 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
 
     old_rects = data->rects;
     data->rects = *new_rects;
+    was_fullscreen = data->fullscreen;
+    data->fullscreen = fullscreen;
 
     TRACE("win %p/%p new_rects %s style %08x flags %08x surface %p\n", hwnd, data->cocoa_window,
           debugstr_window_rects(new_rects), new_style, swp_flags, surface);
@@ -1647,11 +1693,10 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
         }
     }
 
-    if (fullscreen || fullscreen != data->fullscreen)
+    if (fullscreen || fullscreen != was_fullscreen)
     {
         CGRect rect = (fullscreen && !EqualRect(&data->rects.window, &data->rects.visible)) ? cgrect_from_rect(data->rects.window) : CGRectZero;
         macdrv_set_window_mask(data->cocoa_window, rect);
-        data->fullscreen = fullscreen;
     }
 
 done:
