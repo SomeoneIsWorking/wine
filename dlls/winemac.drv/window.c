@@ -103,7 +103,7 @@ static struct macdrv_window_features get_cocoa_window_features(struct macdrv_win
 /***********************************************************************
  *              present_window
  *
- * Outside Painted Wall, a full-screen top-level window with no title bar (win32u's
+ * Outside openSU, a full-screen top-level window with no title bar (win32u's
  * WINE_SWP_FULLSCREEN: it covers a monitor, in the monitor's real coordinates when the display
  * mode is emulated) is shown as an ordinary titled, resizable Mac window shaped like the window the
  * game sees, its picture scaled to that window.

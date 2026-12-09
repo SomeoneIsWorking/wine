@@ -4190,7 +4190,7 @@ void macdrv_view_embed_gl_frame(macdrv_view v, void *surface)
         [CATransaction commit];
         if (created && getenv("WINEMAC_EMBED_DEBUG"))
         {
-            /* the whole tree Painted Wall hosts, from its root, with the new layer in it */
+            /* the whole tree openSU hosts, from its root, with the new layer in it */
             CALayer *root = layer;
             while (root.superlayer) root = root.superlayer;
             fprintf(stderr, "wine-embed: GL frames now shown in a layer; hosted tree:\n");
@@ -4347,12 +4347,12 @@ void macdrv_clear_ime_text(void)
 }
 
 
-/* Embedding experiments for Painted Wall (docs/plans/mac-wine-embed.md in Painted Wall). Off unless set:
+/* Embedding experiments for openSU (docs/plans/mac-wine-embed.md in openSU). Off unless set:
  *   WINEMAC_EMBED_TEST=A  window stays ordered in, transparent, at the back; its own layer
  *                         context id is printed for a CALayerHost
  *   WINEMAC_EMBED_TEST=B  the content view's layer moves into a new CAContext; window ordered out
- *   WINEMAC_EMBED_TEST=hello-only  with PAINTEDWALL_EMBED_SOCKET: say hello, then behave as if not
- *                         embedded (for Painted Wall's fallback)
+ *   WINEMAC_EMBED_TEST=hello-only  with OPENSU_EMBED_SOCKET: say hello, then behave as if not
+ *                         embedded (for openSU's fallback)
  *   WINEMAC_EMBED_STATS=1 every second, Metal drawables presented, shown, and present-to-glass
  *                         p50/p95 (CAMetalLayer only, e.g. DXMT)
  * Output goes to stderr as "wine-embed: ...". */
@@ -4516,11 +4516,11 @@ __attribute__((constructor)) static void embed_stats_init(void)
 
 
 /***********************************************************************
- * Drawing inside Painted Wall's window (Painted Wall docs/plans/mac-wine-embed.md)
+ * Drawing inside openSU's window (openSU docs/plans/mac-wine-embed.md)
  *
- * With PAINTEDWALL_EMBED_SOCKET set, this process connects to Painted Wall's Unix socket at its first window.
+ * With OPENSU_EMBED_SOCKET set, this process connects to openSU's Unix socket at its first window.
  * Each shown top-level window stays ordered in but transparent, at the back and ignoring the
- * mouse, and its own layer context id goes to Painted Wall, which shows it with a CALayerHost. Painted Wall
+ * mouse, and its own layer context id goes to openSU, which shows it with a CALayerHost. openSU
  * sends the screen size Wine reports, focus, keys and mouse; the window frames, cursor state and
  * windows going away come back. Messages are JSON objects, one per line.
  */
@@ -4537,7 +4537,7 @@ static long embed_next_z;
 static void *embed_focus_hwnd;
 static BOOL embed_has_focus;
 static int embed_buttons;
-static CGPoint embed_cursor;                  /* last pointer position from Painted Wall, Wine coords */
+static CGPoint embed_cursor;                  /* last pointer position from openSU, Wine coords */
 static int embed_screen_w, embed_screen_h;
 static double embed_screen_scale;
 static pthread_mutex_t embed_screen_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -4562,11 +4562,11 @@ int macdrv_embed_active(void)
     static int active = -1;
     if (active < 0)
     {
-        const char *path = getenv("PAINTEDWALL_EMBED_SOCKET");
+        const char *path = getenv("OPENSU_EMBED_SOCKET");
         const char *test = embed_test_mode();
         active = path && *path;
         /* WINEMAC_EMBED_TEST=hello-only: say hello and nothing else, with every window left as a
-           normal one, so Painted Wall's fallback to the raised window can be tested */
+           normal one, so openSU's fallback to the raised window can be tested */
         if (active && test && !strcmp(test, "hello-only"))
         {
             active = 0;
@@ -4602,7 +4602,7 @@ static BOOL embed_connect(void);
 static BOOL embed_connect_locked(void);
 static void embed_handle_message(NSDictionary *msg);
 
-/* Any thread. The first display query in a process connects and waits up to 2 s for Painted Wall's
+/* Any thread. The first display query in a process connects and waits up to 2 s for openSU's
    "screen", so a game sees the embedded display from its first look at the screen. */
 int macdrv_embed_get_screen(int *width, int *height)
 {
@@ -4659,7 +4659,7 @@ static WineWindow *embed_window_for_hwnd(void *hwnd)
     return nil;
 }
 
-/* the window that gets keys: the one Painted Wall last pointed at, else the highest normal one shown */
+/* the window that gets keys: the one openSU last pointed at, else the highest normal one shown */
 static WineWindow *embed_key_window(void)
 {
     WineWindow *best = nil;
@@ -4767,7 +4767,7 @@ static void embed_handle_message(NSDictionary *msg)
         }
         for (b = 0; b < 3; b++)
         {
-            /* Painted Wall: left 1, right 2, middle 4; Cocoa button numbers 0, 1, 2 */
+            /* openSU: left 1, right 2, middle 4; Cocoa button numbers 0, 1, 2 */
             if (((buttons ^ embed_buttons) >> b) & 1)
             {
                 event = macdrv_create_event(MOUSE_BUTTON, window);
@@ -4924,7 +4924,7 @@ static BOOL embed_connect_locked(void)
 
     if (embed_fd >= 0) return TRUE;
     if (!macdrv_embed_active() || embed_source) return FALSE;  /* connected once and lost it */
-    path = getenv("PAINTEDWALL_EMBED_SOCKET");
+    path = getenv("OPENSU_EMBED_SOCKET");
     if (strlen(path) >= sizeof(addr.sun_path)) return FALSE;
     strcpy(addr.sun_path, path);
     if ((embed_fd = socket(AF_UNIX, SOCK_STREAM, 0)) < 0) return FALSE;

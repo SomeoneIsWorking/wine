@@ -972,7 +972,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
     {
         if (macdrv_embed_active())
         {
-            /* Painted Wall shows or hides the cursor over the game; the system cursor is left alone */
+            /* openSU shows or hides the cursor over the game; the system cursor is left alone */
             macdrv_embed_cursor_hidden(clientWantsCursorHidden);
             return;
         }
@@ -2613,7 +2613,7 @@ int macdrv_clip_cursor(CGRect r)
 {
     __block int ret;
 
-    /* held: clipping would detach the user's own pointer (embedded, Painted Wall sends relative motion instead) */
+    /* held: clipping would detach the user's own pointer (embedded, openSU sends relative motion instead) */
     if (macdrv_hold_background()) return TRUE;
 
     OnMainThread(^{

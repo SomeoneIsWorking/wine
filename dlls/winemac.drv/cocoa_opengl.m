@@ -354,10 +354,10 @@ void macdrv_flush_opengl_context(macdrv_opengl_context c)
 /***********************************************************************
  *              macdrv_embed_present_opengl
  *
- * Embedded in Painted Wall, a window is shown through a CALayerHost of its layer
+ * Embedded in openSU, a window is shown through a CALayerHost of its layer
  * tree, and AppKit's GL backing layer (_NSOpenGLViewBackingLayer) composites
  * from a private surface that doesn't come through it: the game draws but
- * Painted Wall shows black.  So each frame the back buffer is copied on the GPU
+ * openSU shows black.  So each frame the back buffer is copied on the GPU
  * into one of two IOSurfaces, which is then shown in a plain layer over the
  * view (macdrv_view_embed_gl_frame).  Called on the swapping thread with the
  * context current, before the swap; GL state touched is put back.
@@ -446,7 +446,7 @@ void macdrv_embed_present_opengl(macdrv_opengl_context c, macdrv_view v, int wid
  *              macdrv_embed_dump_opengl
  *
  * Frame probe (WINEMAC_FRAME_DUMP) for an embedded window: saves the
- * IOSurface last handed to the layer Painted Wall shows as a .ppm at path and
+ * IOSurface last handed to the layer openSU shows as a .ppm at path and
  * summarises it, so the probe covers the frame up to the hosted layer tree.
  */
 int macdrv_embed_dump_opengl(macdrv_opengl_context c, const char *path, char *summary, int size)

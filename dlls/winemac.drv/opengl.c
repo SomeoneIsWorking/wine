@@ -2763,7 +2763,7 @@ static void *macdrv_get_proc_address(const char *name)
  * is read back, saved
  * as <folder>/frame-<pid>-<swap>.ppm (frame-<pid>-latest.ppm is kept
  * current too) and summarised on stderr: its size and how much of it isn't
- * black.  Embedded in Painted Wall, the frame handed to the layer Painted Wall shows is
+ * black.  Embedded in openSU, the frame handed to the layer openSU shows is
  * saved and summarised too (embed-<pid>-<swap>.ppm).  Runs on the swapping thread with the game's context current, and
  * puts back every piece of GL state it touches.
  */
@@ -2865,7 +2865,7 @@ static void frame_dump(struct macdrv_context *context)
         if (macdrv_embed_dump_opengl(context->context, path, summary, sizeof(summary)))
             fprintf(stderr, "winemac frame-dump: swap %u %s\n", swap, summary);
         else
-            fprintf(stderr, "winemac frame-dump: swap %u embedded, but no frame handed to Painted Wall's layer yet\n", swap);
+            fprintf(stderr, "winemac frame-dump: swap %u embedded, but no frame handed to openSU's layer yet\n", swap);
     }
     free(pixels);
 }

@@ -744,7 +744,7 @@ static CGDisplayModeRef find_best_display_mode(DEVMODEW *devmode, CFArrayRef dis
  *              ChangeDisplaySettings  (MACDRV.@)
  *
  */
-/* Drawn inside Painted Wall's window: one virtual display the size Painted Wall sends, and display modes that
+/* Drawn inside openSU's window: one virtual display the size openSU sends, and display modes that
  * only change what Wine reports (the real displays are never touched), as in a Gamescope session. */
 static int embed_mode_w, embed_mode_h;
 
@@ -795,7 +795,7 @@ static UINT embed_update_display_devices(const struct gdi_device_manager *device
         macdrv_free_gpus(gpus);
     }
     else
-        device_manager->add_gpu("Painted Wall", &pci_id, NULL, param);
+        device_manager->add_gpu("openSU", &pci_id, NULL, param);
 
     device_manager->add_source("0000", DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE,
                                NtUserGetSystemDpiForProcess(NULL), param);
@@ -1128,7 +1128,7 @@ void macdrv_displays_changed(const macdrv_event *event)
         NtUserGetWindowThread(hwnd, &desktop_pid) == GetCurrentThreadId())
     {
         NtUserCallNoParam(NtUserCallNoParam_DisplayModeChanged);
-        /* Painted Wall resized the screen: tell the game's windows, as Windows does when the resolution
+        /* openSU resized the screen: tell the game's windows, as Windows does when the resolution
            changes (Wine itself only tells the desktop window, and Unity waits for this to resize) */
         if (macdrv_embed_active() && desktop_pid != GetCurrentProcessId())
             NtUserPostMessage(HWND_BROADCAST, WM_DISPLAYCHANGE, 32,

@@ -215,7 +215,7 @@ extern int macdrv_get_cursor_position(CGPoint *pos);
 extern int macdrv_set_cursor_position(CGPoint pos);
 extern int macdrv_clip_cursor(CGRect rect);
 
-/* drawing inside Painted Wall's window (cocoa_window.m) */
+/* drawing inside openSU's window (cocoa_window.m) */
 extern int macdrv_embed_active(void);
 extern int macdrv_hold_background(void);
 extern void macdrv_view_embed_gl_frame(macdrv_view v, void *surface);
