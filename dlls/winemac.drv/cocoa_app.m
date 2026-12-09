@@ -224,8 +224,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     - (void) transformProcessToForeground:(BOOL)activateIfTransformed
     {
-        /* Drawn inside Painted Wall's window: no Dock icon, menu bar or activation of our own. */
-        if (macdrv_embed_active())
+        /* Held in the background: no Dock icon, menu bar or activation of our own. */
+        if (macdrv_hold_background())
         {
             if ([NSApp activationPolicy] != NSApplicationActivationPolicyAccessory)
                 [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -544,6 +544,41 @@ static NSString* WineLocalizedString(unsigned int stringID)
         // out-of-date cached info.  This method is called infrequently enough
         // that getting the screen height each time is not prohibitively expensive.
         rect->origin.y = NSMaxY([[NSScreen screens][0] frame]) - NSMaxY(*rect);
+    }
+
+    /* Top-down Mac screen points to where Wine sees them and back: a presented window shows Wine's
+       rect at its own size, so points over it are scaled; elsewhere they pass unchanged. */
+    - (CGPoint) winePointForMacPoint:(CGPoint)pt window:(WineWindow*)window
+    {
+        if ([window isKindOfClass:[WineWindow class]] && window.presented)
+            return [window winePointForMacPoint:pt];
+        for (window in [NSApp orderedWindows])
+        {
+            NSRect content;
+
+            if (![window isKindOfClass:[WineWindow class]] || !window.presented || ![window isVisible]) continue;
+            content = [window contentRectForFrameRect:[window frame]];
+            [self flipRect:&content];
+            if (NSPointInRect(NSPointFromCGPoint(pt), content))
+                return [window winePointForMacPoint:pt];
+        }
+        return pt;
+    }
+
+    - (CGPoint) macPointForWinePoint:(CGPoint)pt
+    {
+        WineWindow* window;
+
+        for (window in [NSApp orderedWindows])
+        {
+            NSRect rect;
+
+            if (![window isKindOfClass:[WineWindow class]] || !window.presented || ![window isVisible]) continue;
+            rect = window.pictureRect;
+            if (pt.x >= NSMinX(rect) && pt.x <= NSMaxX(rect) && pt.y >= NSMinY(rect) && pt.y <= NSMaxY(rect))
+                return [window macPointForWinePoint:pt];
+        }
+        return pt;
     }
 
     - (WineWindow*) frontWineWindow
@@ -919,6 +954,11 @@ static NSString* WineLocalizedString(unsigned int stringID)
         {
             /* Painted Wall shows or hides the cursor over the game; the system cursor is left alone */
             macdrv_embed_cursor_hidden(clientWantsCursorHidden);
+            return;
+        }
+        if (macdrv_hold_background())
+        {
+            /* the user's pointer is never hidden */
             return;
         }
 
@@ -1412,7 +1452,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
             {
                 if (self.clippingCursor)
                     [clipCursorHandler clipCursorLocation:&point];
-                point = cgpoint_win_from_mac(point);
+                point = cgpoint_win_from_mac([self winePointForMacPoint:point window:targetWindow]);
                 x = floor(point.x);
                 y = floor(point.y);
                 flags |= MOUSEEVENTF_ABSOLUTE;
@@ -1547,7 +1587,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
             {
                 unsigned int button = [theEvent buttonNumber], flags = MOUSEEVENTF_ABSOLUTE, data = 0;
                 unsigned long time_ms = [self ticksForEventTime:[theEvent timestamp]];
-                pt = cgpoint_win_from_mac(pt);
+                pt = cgpoint_win_from_mac([self winePointForMacPoint:pt window:window]);
 
                 if (pressed)
                 {
@@ -1650,7 +1690,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
                 double x, y;
                 BOOL continuous = FALSE;
 
-                pt = cgpoint_win_from_mac(pt);
+                pt = cgpoint_win_from_mac([self winePointForMacPoint:pt window:window]);
 
                 if (CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous))
                 {
@@ -1996,7 +2036,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
         NSDictionary *userInfo;
 
         if ([NSApp isActive]) return;  /* Nothing to do. */
-        if (macdrv_embed_active()) return;  /* Painted Wall has the foreground */
+        if (macdrv_hold_background()) return;  /* the user's app keeps the foreground */
 
         if (!ignore ||
             ![NSApplication instancesRespondToSelector:@selector(yieldActivationToApplication:)])
@@ -2515,8 +2555,9 @@ int macdrv_get_cursor_position(CGPoint *pos)
 
     OnMainThread(^{
         NSPoint location = [NSEvent mouseLocation];
-        location = [[WineApplicationController sharedController] flippedMouseLocation:location];
-        *pos = cgpoint_win_from_mac(NSPointToCGPoint(location));
+        WineApplicationController* controller = [WineApplicationController sharedController];
+        location = [controller flippedMouseLocation:location];
+        *pos = cgpoint_win_from_mac([controller winePointForMacPoint:NSPointToCGPoint(location) window:nil]);
     });
 
     return TRUE;
@@ -2535,7 +2576,12 @@ int macdrv_set_cursor_position(CGPoint pos)
     OnMainThread(^{
         /* embedded: only the position Wine reports moves; the user's pointer stays put */
         if (macdrv_embed_set_cursor(pos)) ret = TRUE;
-        else ret = [[WineApplicationController sharedController] setCursorPosition:cgpoint_mac_from_win(pos)];
+        else if (macdrv_hold_background()) ret = TRUE;  /* the user's pointer stays put */
+        else
+        {
+            WineApplicationController* controller = [WineApplicationController sharedController];
+            ret = [controller setCursorPosition:[controller macPointForWinePoint:cgpoint_mac_from_win(pos)]];
+        }
     });
 
     return ret;
@@ -2552,8 +2598,8 @@ int macdrv_clip_cursor(CGRect r)
 {
     __block int ret;
 
-    /* embedded: clipping would detach the user's own pointer; Painted Wall sends relative motion instead */
-    if (macdrv_embed_active()) return TRUE;
+    /* held: clipping would detach the user's own pointer (embedded, Painted Wall sends relative motion instead) */
+    if (macdrv_hold_background()) return TRUE;
 
     OnMainThread(^{
         WineApplicationController* controller = [WineApplicationController sharedController];
@@ -2561,7 +2607,14 @@ int macdrv_clip_cursor(CGRect r)
         CGRect rect = r;
 
         if (!CGRectIsInfinite(rect))
+        {
+            CGPoint min, max;
+
             rect = cgrect_mac_from_win(rect);
+            min = [controller macPointForWinePoint:CGPointMake(CGRectGetMinX(rect), CGRectGetMinY(rect))];
+            max = [controller macPointForWinePoint:CGPointMake(CGRectGetMaxX(rect), CGRectGetMaxY(rect))];
+            rect = CGRectMake(min.x, min.y, max.x - min.x, max.y - min.y);
+        }
 
         if (!CGRectIsInfinite(rect))
         {

@@ -207,6 +207,7 @@ extern int macdrv_clip_cursor(CGRect rect);
 
 /* drawing inside Painted Wall's window (cocoa_window.m) */
 extern int macdrv_embed_active(void);
+extern int macdrv_hold_background(void);
 extern int macdrv_embed_get_screen(int *width, int *height);
 extern int macdrv_embed_get_cursor(CGPoint *pos);
 extern int macdrv_embed_set_cursor(CGPoint pos);
@@ -455,7 +456,9 @@ extern void macdrv_order_cocoa_window(WineWindow *window, WineWindow *prev,
         WineWindow *next, bool activate);
 extern void macdrv_hide_cocoa_window(WineWindow *window);
 extern void macdrv_set_cocoa_window_frame(WineWindow *window, const CGRect* new_frame);
+extern void macdrv_set_cocoa_window_presented(WineWindow *window, int presented, CGSize size, CGRect picture);
 extern void macdrv_get_cocoa_window_frame(WineWindow *window, CGRect* out_frame);
+extern void macdrv_get_view_shown_rect(WineContentView *view, CGRect* out_rect);
 extern void macdrv_set_cocoa_parent_window(WineWindow *window, WineWindow *parent);
 extern void macdrv_window_set_io_surface(WineWindow *window, IOSurfaceRef s, CGRect rect, CGRect dirty);
 extern void macdrv_window_shape_changed(WineWindow *window, bool has_shape);

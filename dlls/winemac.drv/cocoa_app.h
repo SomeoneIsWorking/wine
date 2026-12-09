@@ -124,6 +124,8 @@ enum {
     - (void) windowWillOrderOut:(WineWindow*)window;
 
     - (void) flipRect:(NSRect*)rect;
+    - (CGPoint) winePointForMacPoint:(CGPoint)pt window:(WineWindow*)window;
+    - (CGPoint) macPointForWinePoint:(CGPoint)pt;
     - (NSPoint) flippedMouseLocation:(NSPoint)point;
 
     - (WineWindow*) frontWineWindow;

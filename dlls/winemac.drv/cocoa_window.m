@@ -900,6 +900,7 @@ static inline BOOL stage_manager_enabled(void)
     static WineWindow* causing_becomeKeyWindow;
 
     @synthesize disabled, noForeground, preventsAppActivation, floating, fullscreen, fakingClose, closing, latentParentWindow, hwnd, queue;
+    @synthesize presented, pictureRect;
     @synthesize drawnSinceShown;
     @synthesize shapeChangedSinceLastDraw;
     @synthesize usePerPixelAlpha;
@@ -997,6 +998,7 @@ static inline BOOL stage_manager_enabled(void)
 
     - (BOOL) preventResizing
     {
+        if (presented) return NO;
         BOOL preventForClipping = cursor_clipping_locks_windows && [[WineApplicationController sharedController] clippingCursor];
         return ([self styleMask] & NSWindowStyleMaskResizable) && (disabled || !resizable || preventForClipping);
     }
@@ -1068,13 +1070,29 @@ static inline BOOL stage_manager_enabled(void)
 
     - (void) setWindowFeatures:(const struct macdrv_window_features*)wf
     {
+        wineStyleMask = style_mask_for_features(wf);
+        wineShadow = wf->shadow;
+        self.preventsAppActivation = wf->prevents_app_activation;
+        [self applyStyleMask:presented ? [self presentedStyleMask] : wineStyleMask];
+
+        resizable = wf->resizable;
+        [self adjustFeaturesForState];
+        [self setHasShadow:presented || wineShadow];
+    }
+
+    - (NSUInteger) presentedStyleMask
+    {
+        return NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
+               NSWindowStyleMaskResizable | (wineStyleMask & NSWindowStyleMaskNonactivatingPanel);
+    }
+
+    - (void) applyStyleMask:(NSUInteger)style
+    {
         static const NSUInteger usedStyles = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
                                              NSWindowStyleMaskResizable | NSWindowStyleMaskUtilityWindow | NSWindowStyleMaskBorderless |
                                              NSWindowStyleMaskNonactivatingPanel;
         NSUInteger currentStyle = [self styleMask];
-        NSUInteger newStyle = style_mask_for_features(wf) | (currentStyle & ~usedStyles);
-
-        self.preventsAppActivation = wf->prevents_app_activation;
+        NSUInteger newStyle = style | (currentStyle & ~usedStyles);
 
         if (newStyle != currentStyle)
         {
@@ -1113,10 +1131,90 @@ static inline BOOL stage_manager_enabled(void)
             if ([[self title] length] == 0 && [title length] > 0)
                 [self setTitle:title];
         }
+    }
 
-        resizable = wf->resizable;
+    /* A presented window (see present_window) is a titled, resizable window locked to the aspect of
+       the size the game sees; Wine's rect for it stays as Wine set it. */
+    - (void) setPresented:(BOOL)nowPresented size:(NSSize)size picture:(NSRect)picture
+    {
+        presentedSize = size;
+        pictureRect = picture;
+        if (nowPresented == presented)
+        {
+            if (presented) [self presentWineRect];
+            return;
+        }
+        presented = nowPresented;
+        [self applyStyleMask:presented ? [self presentedStyleMask] : wineStyleMask];
+        [self setHasShadow:presented || wineShadow];
+        if (presented)
+        {
+            [self setMask:CGRectZero];
+            [self presentWineRect];
+        }
+        else
+        {
+            NSRect rect = wineRect;
+
+            fittedSize = NSZeroSize;
+            [self setContentResizeIncrements:NSMakeSize(1, 1)];
+            [[self contentView] setBounds:NSMakeRect(0, 0, NSWidth([[self contentView] frame]), NSHeight([[self contentView] frame]))];
+            [self setFrameFromWine:rect];
+        }
         [self adjustFeaturesForState];
-        [self setHasShadow:wf->shadow];
+        [self adjustFullScreenBehavior:[self collectionBehavior]];
+    }
+
+    /* For a new game size, the frame is that size scaled down to fit the main screen's visible area
+       and centred there; the content view's bounds are the picture's rect, so it scales. */
+    - (void) presentWineRect
+    {
+        NSSize size = presentedSize;
+
+        if (NSIsEmptyRect(wineRect) || size.width < 1 || size.height < 1) return;
+        if (!NSEqualSizes(size, fittedSize))
+        {
+            NSRect visible = [[[NSScreen screens] firstObject] visibleFrame];
+            NSRect frame = [self frameRectForContentRect:NSMakeRect(0, 0, size.width, size.height)];
+            CGFloat title = frame.size.height - size.height;
+            CGFloat scale = MIN(1.0, MIN(visible.size.width / size.width, (visible.size.height - title) / size.height));
+
+            fittedSize = size;
+            frame = [self frameRectForContentRect:NSMakeRect(0, 0, floor(size.width * scale), floor(size.height * scale))];
+            frame.origin = NSMakePoint(floor(NSMidX(visible) - frame.size.width / 2),
+                                       floor(NSMidY(visible) - frame.size.height / 2));
+            [self setContentAspectRatio:size];
+            [self setFrame:frame display:YES];
+        }
+        [self updatePresentedBounds];
+    }
+
+    - (void) updatePresentedBounds
+    {
+        [[self contentView] setBounds:NSMakeRect(NSMinX(pictureRect) - NSMinX(wineRect), NSMinY(pictureRect) - NSMinY(wineRect),
+                                                 NSWidth(pictureRect), NSHeight(pictureRect))];
+    }
+
+    /* top-down Mac screen points over a presented window, to where Wine sees them and back */
+    - (NSRect) presentedContentRect
+    {
+        NSRect content = [self contentRectForFrameRect:[self frame]];
+        [[WineApplicationController sharedController] flipRect:&content];
+        return content;
+    }
+
+    - (CGPoint) winePointForMacPoint:(CGPoint)pt
+    {
+        NSRect content = [self presentedContentRect];
+        return CGPointMake(NSMinX(pictureRect) + (pt.x - NSMinX(content)) * NSWidth(pictureRect) / NSWidth(content),
+                           NSMinY(pictureRect) + (pt.y - NSMinY(content)) * NSHeight(pictureRect) / NSHeight(content));
+    }
+
+    - (CGPoint) macPointForWinePoint:(CGPoint)pt
+    {
+        NSRect content = [self presentedContentRect];
+        return CGPointMake(NSMinX(content) + (pt.x - NSMinX(pictureRect)) * NSWidth(content) / NSWidth(pictureRect),
+                           NSMinY(content) + (pt.y - NSMinY(pictureRect)) * NSHeight(content) / NSHeight(pictureRect));
     }
 
     // Indicates if the window would be visible if the app were not hidden.
@@ -1730,6 +1828,12 @@ static inline BOOL stage_manager_enabled(void)
 
             [self embedTestApply];
             [self embedReport:!prev && !next];
+            /* held on the plain desktop: shown, but behind the user's windows */
+            if (macdrv_hold_background() && !macdrv_embed_active())
+            {
+                [self setIgnoresMouseEvents:YES];
+                [self orderBack:nil];
+            }
         }
     }
 
@@ -1832,6 +1936,14 @@ static inline BOOL stage_manager_enabled(void)
 
     - (void) setFrameFromWine:(NSRect)contentRect
     {
+        wineRect = contentRect;
+        if (presented)
+        {
+            [queue discardEventsMatchingMask:event_mask_for_type(WINDOW_FRAME_CHANGED) forWindow:self];
+            [self presentWineRect];
+            return;
+        }
+
         /* Origin is (left, top) in a top-down space.  Need to convert it to
            (left, bottom) in a bottom-up space. */
         [[WineApplicationController sharedController] flipRect:&contentRect];
@@ -2071,6 +2183,8 @@ static inline BOOL stage_manager_enabled(void)
         macdrv_event* event;
         NSUInteger style = self.styleMask;
 
+        if (presented) return;  /* Wine's rect stays as Wine set it */
+
         if (isFullscreen)
             style |= NSWindowStyleMaskFullScreen;
         else
@@ -2250,22 +2364,22 @@ static inline BOOL stage_manager_enabled(void)
     /*
      * ---------- NSWindow method overrides ----------
      */
-    /* Embedded in Painted Wall (PAINTEDWALL_EMBED_SOCKET): the window stays a transparent normal-level window
-       behind everything, which clicks pass through and which never becomes key; focus and input
-       come over the socket. Fullscreen and topmost windows would otherwise get a raised level. */
+    /* Held in the background (macdrv_hold_background): the window stays a normal-level window
+       behind everything, which clicks pass through and which never becomes key; embedded, focus and
+       input come over the socket. Fullscreen and topmost windows would otherwise get a raised level. */
     - (void) setLevel:(NSWindowLevel)level
     {
-        [super setLevel:macdrv_embed_active() ? NSNormalWindowLevel : level];
+        [super setLevel:macdrv_hold_background() ? NSNormalWindowLevel : level];
     }
 
     - (void) setIgnoresMouseEvents:(BOOL)ignore
     {
-        [super setIgnoresMouseEvents:macdrv_embed_active() ? YES : ignore];
+        [super setIgnoresMouseEvents:macdrv_hold_background() ? YES : ignore];
     }
 
     - (BOOL) canBecomeKeyWindow
     {
-        if (macdrv_embed_active()) return NO;
+        if (macdrv_hold_background()) return NO;
         if (causing_becomeKeyWindow == self) return YES;
         if (self.disabled || self.noForeground) return NO;
         if ([self isKeyWindow]) return YES;
@@ -2277,7 +2391,7 @@ static inline BOOL stage_manager_enabled(void)
 
     - (BOOL) canBecomeMainWindow
     {
-        if (macdrv_embed_active()) return NO;
+        if (macdrv_hold_background()) return NO;
         return [self canBecomeKeyWindow];
     }
 
@@ -2559,7 +2673,7 @@ static inline BOOL stage_manager_enabled(void)
     - (void) setMask:(CGRect)rect
     {
         /* Draw black bars to cover every part of the window except for 'rect'.
-         * Intended for use on a window covering the full screen.
+         * Intended for use on a window covering the full screen; a presented one shows only 'rect'.
          */
         if (self.contentViewMaskLayer)
         {
@@ -2567,7 +2681,7 @@ static inline BOOL stage_manager_enabled(void)
             self.contentViewMaskLayer = nil;
         }
 
-        if (CGRectIsEmpty(rect))
+        if (CGRectIsEmpty(rect) || presented)
             return;
 
         CAShapeLayer *shapeLayer = [CAShapeLayer layer];
@@ -2850,6 +2964,12 @@ static inline BOOL stage_manager_enabled(void)
                 resizingFromLeft = TRUE;
             if (NSMaxY(frame) != NSMaxY(frameAtResizeStart))
                 resizingFromTop = TRUE;
+        }
+
+        if (presented)
+        {
+            [self updatePresentedBounds];
+            return;
         }
 
         if (ignore_windowResize || exitingFullScreen) return;
@@ -3322,6 +3442,20 @@ void macdrv_set_cocoa_window_frame(WineWindow *window, const CGRect* new_frame)
 }
 
 /***********************************************************************
+ *              macdrv_set_cocoa_window_presented
+ *
+ * Show a full-screen window as an ordinary titled one of the game's size (see present_window).
+ */
+void macdrv_set_cocoa_window_presented(macdrv_window w, int presented, CGSize size, CGRect picture)
+{
+    WineWindow* window = (WineWindow*)w;
+
+    OnMainThread(^{
+        [window setPresented:presented != 0 size:NSSizeFromCGSize(size) picture:NSRectFromCGRect(picture)];
+    });
+}
+
+/***********************************************************************
  *              macdrv_get_cocoa_window_frame
  *
  * Gets the frame of a Cocoa window.
@@ -3558,6 +3692,30 @@ void macdrv_dispose_view(WineContentView *view)
         [window updateForGLSubviews];
     });
 }
+}
+
+/***********************************************************************
+ *              macdrv_get_view_shown_rect
+ *
+ * Where a view appears in its window, in points from the content's top-left, after any scaling
+ * of the content view's bounds.
+ */
+void macdrv_get_view_shown_rect(macdrv_view v, CGRect* out_rect)
+{
+    NSView* view = (NSView*)v;
+
+    OnMainThread(^{
+        NSView* content = [[view window] contentView];
+        NSRect rect = content ? [view convertRect:[view bounds] toView:nil] : NSZeroRect;
+
+        if (content)
+        {
+            NSRect frame = [content frame];
+            rect.origin.y = NSMaxY(frame) - NSMaxY(rect);
+            rect.origin.x -= NSMinX(frame);
+        }
+        *out_rect = NSRectToCGRect(rect);
+    });
 }
 
 /***********************************************************************
@@ -4243,6 +4401,19 @@ static double embed_screen_scale;
 static pthread_mutex_t embed_screen_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void embed_hello_only(const char *path);
+
+/* Windows stay behind the user's and never take the keyboard, clicks, activation or the pointer:
+   when embedded, and for a test run on the plain desktop (WINEMAC_BACKGROUND=1) */
+int macdrv_hold_background(void)
+{
+    static int hold = -1;
+    if (hold < 0)
+    {
+        const char *env = getenv("WINEMAC_BACKGROUND");
+        hold = macdrv_embed_active() || (env && !strcmp(env, "1"));
+    }
+    return hold;
+}
 
 int macdrv_embed_active(void)
 {
