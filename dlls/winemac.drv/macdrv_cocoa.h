@@ -211,6 +211,7 @@ extern int macdrv_hold_background(void);
 extern int macdrv_embed_get_screen(int *width, int *height);
 extern int macdrv_embed_get_cursor(CGPoint *pos);
 extern int macdrv_embed_set_cursor(CGPoint pos);
+extern int macdrv_embed_clip_cursor(CGRect rect);
 extern void macdrv_embed_cursor_hidden(int hidden);
 
 
