@@ -1,0 +1,5 @@
+UNIXLIB   = wineaaudio.so
+UNIX_LIBS    = $(AAUDIO_LIBS) $(PTHREAD_LIBS)
+
+SOURCES = \
+	aaudio.c

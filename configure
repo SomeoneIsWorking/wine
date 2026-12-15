@@ -755,6 +755,7 @@ CAPSTONE_PE_CFLAGS
 MINGW_PKG_CONFIG
 ANDROID_HOME
 GRADLE
+AAUDIO_LIBS
 WINELOADER_DEPENDS
 OPENCL_LIBS
 COREAUDIO_LIBS
@@ -1614,6 +1615,7 @@ enable_windows_ui
 enable_windows_web
 enable_windowscodecs
 enable_windowscodecsext
+enable_wineaaudio_drv
 enable_winealsa_drv
 enable_wineandroid_drv
 enable_winebth_sys
@@ -12512,6 +12514,9 @@ printf '%s\n' "#define _GNU_SOURCE 1" >>confdefs.h
     LDDLLFLAGS="-fPIC"
     LDEXECFLAGS="-Wl,-pie"
     enable_wineandroid_drv=${enable_wineandroid_drv:-yes}
+    enable_wineaaudio_drv=${enable_wineaaudio_drv:-yes}
+    AAUDIO_LIBS="-laaudio"
+
     { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking whether the compiler supports -Wl,-z,defs" >&5
 printf %s "checking whether the compiler supports -Wl,-z,defs... " >&6; }
 if test ${ac_cv_cflags__Wl__z_defs+y}
@@ -12574,10 +12579,10 @@ then :
 fi
     case $HOST_ARCH in
       aarch64|x86_64)
-        WINEPRELOADER_LDFLAGS="-static-pie -nostartfiles -nodefaultlibs" ;;
+                WINEPRELOADER_LDFLAGS="-static-pie -nostartfiles -nodefaultlibs" ;;
       *)
         WINEPRELOADER_LDFLAGS="-static -nostartfiles -nodefaultlibs -Wl,-Ttext=0x7d400000"
-    { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking whether the compiler supports -Wl,--rosegment" >&5
+        { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking whether the compiler supports -Wl,--rosegment" >&5
 printf %s "checking whether the compiler supports -Wl,--rosegment... " >&6; }
 if test ${ac_cv_cflags__Wl___rosegment+y}
 then :
@@ -12606,8 +12611,7 @@ printf '%s\n' "$ac_cv_cflags__Wl___rosegment" >&6; }
 if test "x$ac_cv_cflags__Wl___rosegment" = xyes
 then :
   WINEPRELOADER_LDFLAGS="$WINEPRELOADER_LDFLAGS -Wl,--rosegment"
-fi
- ;;
+fi ;;
     esac
 
     { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking for -lGLESv2" >&5
@@ -13022,6 +13026,7 @@ esac
 
 enable_winecoreaudio_drv=${enable_winecoreaudio_drv:-no}
 enable_wineandroid_drv=${enable_wineandroid_drv:-no}
+enable_wineaaudio_drv=${enable_wineaaudio_drv:-no}
 enable_winemac_drv=${enable_winemac_drv:-no}
 
 
@@ -19602,7 +19607,7 @@ esac
 fi
 
 
-if test "x$enable_winealsa_drv$enable_winecoreaudio_drv$enable_winepulse_drv$enable_wineoss_drv$enable_wineandroid_drv" = xnonononono -a \
+if test "x$enable_winealsa_drv$enable_winecoreaudio_drv$enable_winepulse_drv$enable_wineoss_drv$enable_wineaaudio_drv" = xnonononono -a \
         "x$with_alsa$with_coreaudio$with_oss$with_pulse" != xnononono
 then
     as_fn_append wine_warnings "|No sound system was found. Windows applications will be silent."
@@ -22891,6 +22896,7 @@ wine_fn_config_makefile dlls/windowscodecs enable_windowscodecs
 wine_fn_config_makefile dlls/windowscodecs/tests enable_tests
 wine_fn_config_makefile dlls/windowscodecsext enable_windowscodecsext
 wine_fn_config_makefile dlls/windowscodecsext/tests enable_tests
+wine_fn_config_makefile dlls/wineaaudio.drv enable_wineaaudio_drv
 wine_fn_config_makefile dlls/winealsa.drv enable_winealsa_drv
 wine_fn_config_makefile dlls/wineandroid.drv enable_wineandroid_drv
 wine_fn_config_makefile dlls/winebth.sys enable_winebth_sys
@@ -24129,6 +24135,7 @@ SYSTEMCONFIGURATION_LIBS = $SYSTEMCONFIGURATION_LIBS
 COREAUDIO_LIBS = $COREAUDIO_LIBS
 OPENCL_LIBS = $OPENCL_LIBS
 WINELOADER_DEPENDS = $WINELOADER_DEPENDS
+AAUDIO_LIBS = $AAUDIO_LIBS
 GRADLE = $GRADLE
 ANDROID_HOME = $ANDROID_HOME
 MINGW_PKG_CONFIG = $MINGW_PKG_CONFIG
