@@ -529,6 +529,7 @@ struct android_window_surface
 {
     struct window_surface header;
     ANativeWindow        *window;
+    BOOL                  clipped;     /* an empty clip region hides the whole surface */
     UINT                  clip_count;
     RECT                 *clip_rects;
 };
@@ -570,6 +571,8 @@ static void android_surface_set_clip( struct window_surface *window_surface, con
 
     free( surface->clip_rects );
     surface->clip_rects = NULL;
+    surface->clip_count = 0;
+    surface->clipped = rects != NULL;
 
     if (!count || !(surface->clip_rects = malloc( count * sizeof(*rects) ))) return;
     memcpy( surface->clip_rects, rects, count * sizeof(*rects) );
@@ -629,7 +632,7 @@ static BOOL android_surface_flush( struct window_surface *window_surface, const 
             if (color_key != CLR_INVALID)
                 for (x = 0; x < width; x++) if ((src[x] & 0xffffff) == color_key) dst[x] = 0;
 
-            if (rgn_rect)
+            if (surface->clipped)
             {
                 while (rgn_rect < end && rgn_rect->bottom <= y) rgn_rect++;
                 apply_line_region( dst, width, locked.left, y, rgn_rect, end );
