@@ -119,7 +119,9 @@ enum native_window_perform
     NATIVE_WINDOW_SET_BUFFERS_HDR10_PLUS_METADATA = 34,
     NATIVE_WINDOW_SET_AUTO_PREROTATION        = 35,
     NATIVE_WINDOW_GET_LAST_DEQUEUE_START      = 36,
-    NATIVE_WINDOW_SET_DEQUEUE_TIMEOUT         = 37
+    NATIVE_WINDOW_SET_DEQUEUE_TIMEOUT         = 37,
+    /* api and three flags; the Android 17 Vulkan loader connects with it */
+    NATIVE_WINDOW_API_CONNECT_WITH_LISTENER   = 57
 };
 
 enum native_window_api

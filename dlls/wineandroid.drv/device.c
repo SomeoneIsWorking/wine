@@ -749,6 +749,10 @@ static int perform_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size
         ret = parent->perform( parent, res->operation, res->args[0] );
         if (!ret) win_data->api = res->args[0];
         break;
+    case NATIVE_WINDOW_API_CONNECT_WITH_LISTENER:
+        ret = parent->perform( parent, res->operation, res->args[0], res->args[1], res->args[2], res->args[3] );
+        if (!ret) win_data->api = res->args[0];
+        break;
     case NATIVE_WINDOW_API_DISCONNECT:
         ret = parent->perform( parent, res->operation, res->args[0] );
         if (!ret) win_data->api = 0;
@@ -1334,6 +1338,14 @@ static int perform( ANativeWindow *window, int operation, ... )
     case NATIVE_WINDOW_SET_AUTO_PREROTATION:
         perf.args[0] = va_arg( args, int );
         TRACE( "hwnd %p %s arg %d\n", win->hwnd, names[operation], perf.args[0] );
+        break;
+    case NATIVE_WINDOW_API_CONNECT_WITH_LISTENER:
+        perf.args[0] = va_arg( args, int );
+        perf.args[1] = va_arg( args, int );
+        perf.args[2] = va_arg( args, int );
+        perf.args[3] = va_arg( args, int );
+        TRACE( "hwnd %p API_CONNECT_WITH_LISTENER api %d flags %d %d %d\n", win->hwnd,
+               perf.args[0], perf.args[1], perf.args[2], perf.args[3] );
         break;
     case NATIVE_WINDOW_SET_USAGE64:
     case NATIVE_WINDOW_SET_DEQUEUE_TIMEOUT:
