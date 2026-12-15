@@ -766,6 +766,7 @@ static int perform_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size
     case NATIVE_WINDOW_SET_AUTO_REFRESH:
     case NATIVE_WINDOW_ENABLE_FRAME_TIMESTAMPS:
     case NATIVE_WINDOW_SET_AUTO_PREROTATION:
+    case NATIVE_WINDOW_SET_PRESENT_MODE:
         ret = parent->perform( parent, res->operation, res->args[0] );
         break;
     case NATIVE_WINDOW_SET_USAGE64:
@@ -1338,6 +1339,10 @@ static int perform( ANativeWindow *window, int operation, ... )
     case NATIVE_WINDOW_SET_AUTO_PREROTATION:
         perf.args[0] = va_arg( args, int );
         TRACE( "hwnd %p %s arg %d\n", win->hwnd, names[operation], perf.args[0] );
+        break;
+    case NATIVE_WINDOW_SET_PRESENT_MODE:
+        perf.args[0] = va_arg( args, int );
+        TRACE( "hwnd %p SET_PRESENT_MODE arg %d\n", win->hwnd, perf.args[0] );
         break;
     case NATIVE_WINDOW_API_CONNECT_WITH_LISTENER:
         perf.args[0] = va_arg( args, int );

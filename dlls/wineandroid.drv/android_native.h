@@ -120,6 +120,8 @@ enum native_window_perform
     NATIVE_WINDOW_SET_AUTO_PREROTATION        = 35,
     NATIVE_WINDOW_GET_LAST_DEQUEUE_START      = 36,
     NATIVE_WINDOW_SET_DEQUEUE_TIMEOUT         = 37,
+    /* 1 for FIFO, 2 for FIFO latest ready; the Android 17 Vulkan loader sets it */
+    NATIVE_WINDOW_SET_PRESENT_MODE            = 53,
     /* api and three flags; the Android 17 Vulkan loader connects with it */
     NATIVE_WINDOW_API_CONNECT_WITH_LISTENER   = 57
 };
