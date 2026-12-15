@@ -178,6 +178,26 @@ static PFN_vkVoidFunction VKAPI_CALL chain_vkGetInstanceProcAddr( VkInstance ins
     return layer_gipa( instance, name );
 }
 
+/* From the process's Windows environment, so a launcher can clear it for one program. */
+static char *get_layer_path(void)
+{
+    static const WCHAR nameW[] = {'W','I','N','E','_','V','U','L','K','A','N','_','L','A','Y','E','R','='};
+    const WCHAR *var = NtCurrentTeb()->Peb->ProcessParameters->Environment;
+    char *path;
+    DWORD len;
+
+    for (; var && *var; var += lstrlenW( var ) + 1)
+    {
+        if (wcsnicmp( var, nameW, ARRAY_SIZE(nameW) )) continue;
+        var += ARRAY_SIZE(nameW);
+        if (!(len = lstrlenW( var )) || !(path = malloc( len * 3 + 1 ))) return NULL;
+        len = ntdll_wcstoumbs( var, len, path, len * 3, FALSE );
+        path[len] = 0;
+        return path;
+    }
+    return NULL;
+}
+
 /***********************************************************************
  *      vulkan_layer_chain
  *
@@ -189,13 +209,14 @@ void vulkan_layer_chain( PFN_vkGetInstanceProcAddr *gipa, PFN_vkGetDeviceProcAdd
     PFN_vkNegotiateLoaderLayerInterfaceVersion negotiate;
     VkNegotiateLayerInterface version = { .sType = LAYER_NEGOTIATE_INTERFACE_STRUCT,
                                           .loaderLayerInterfaceVersion = 2 };
-    const char *path = getenv( "WINE_VULKAN_LAYER" );
+    char *path = get_layer_path();
     void *handle;
 
-    if (!path || !*path) return;
+    if (!path) return;
     if (!(handle = dlopen( path, RTLD_NOW | RTLD_LOCAL )))
     {
         ERR( "Failed to load Vulkan layer %s: %s\n", debugstr_a(path), dlerror() );
+        free( path );
         return;
     }
     if (!(negotiate = dlsym( handle, "vkNegotiateLoaderLayerInterfaceVersion" )) ||
@@ -203,6 +224,7 @@ void vulkan_layer_chain( PFN_vkGetInstanceProcAddr *gipa, PFN_vkGetDeviceProcAdd
     {
         ERR( "Vulkan layer %s does not negotiate interface version 2\n", debugstr_a(path) );
         dlclose( handle );
+        free( path );
         return;
     }
 
@@ -213,4 +235,5 @@ void vulkan_layer_chain( PFN_vkGetInstanceProcAddr *gipa, PFN_vkGetDeviceProcAdd
     *gipa = chain_vkGetInstanceProcAddr;
     *gdpa = layer_gdpa;
     TRACE( "Chained Vulkan layer %s\n", debugstr_a(path) );
+    free( path );
 }
