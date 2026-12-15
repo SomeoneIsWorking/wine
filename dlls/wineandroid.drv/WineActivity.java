@@ -683,7 +683,8 @@ public class WineActivity extends Activity
             is_client = client;
             setSurfaceTextureListener( this );
             setVisibility( VISIBLE );
-            setOpaque( false );
+            // Windows composites a client surface opaque; Android swapchains only offer inherited alpha
+            setOpaque( client );
             setFocusable( !client );
             setFocusableInTouchMode( !client );
         }
