@@ -53,6 +53,7 @@ struct aaudio_stream
     UINT64 written_frames, last_pos_frames;
     UINT32 period_frames, bufsize_frames, held_frames, tmp_buffer_frames, in_dev_frames;
     UINT32 lcl_offs_frames; /* offs into local_buffer where valid data starts */
+    UINT32 dev_queue_frames; /* the device's buffer size; it starts playing once this many are queued */
     REFERENCE_TIME period;
 
     BYTE *local_buffer, *tmp_buffer;
@@ -222,6 +223,7 @@ static aaudio_result_t open_device(struct aaudio_stream *stream)
     AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
     AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
     AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
+    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
     AAudioStreamBuilder_setSampleRate(builder, stream->fmt->nSamplesPerSec);
     AAudioStreamBuilder_setChannelCount(builder, stream->fmt->nChannels);
     AAudioStreamBuilder_setFormat(builder, get_aaudio_format(stream->fmt));
@@ -238,6 +240,16 @@ static aaudio_result_t open_device(struct aaudio_stream *stream)
           AAudioStream_getFormat(stream->dev), AAudioStream_getFramesPerBurst(stream->dev),
           AAudioStream_getBufferSizeInFrames(stream->dev), AAudioStream_getBufferCapacityInFrames(stream->dev));
     return AAUDIO_OK;
+}
+
+/* The device keeps three periods queued, or the one burst it moves at a time when that is longer */
+static void size_device_buffer(struct aaudio_stream *stream)
+{
+    aaudio_result_t res = AAudioStream_setBufferSizeInFrames(stream->dev, stream->period_frames * 3);
+    if (res < 0)
+        WARN("setBufferSizeInFrames failed: %s\n", AAudio_convertResultToText(res));
+    stream->dev_queue_frames = AAudioStream_getBufferSizeInFrames(stream->dev);
+    TRACE("device buffer %u frames\n", stream->dev_queue_frames);
 }
 
 static UINT get_channel_mask(unsigned int channels)
@@ -336,7 +348,11 @@ static NTSTATUS aaudio_create_stream(void *args)
         goto exit;
     }
 
-    stream->bufsize_frames = muldiv(params->duration, params->fmt->nSamplesPerSec, 10000000);
+    size_device_buffer(stream);
+
+    /* the game's buffer holds a full device buffer and a period, or the device never starts */
+    stream->bufsize_frames = max(muldiv(params->duration, params->fmt->nSamplesPerSec, 10000000),
+                                 stream->dev_queue_frames + stream->period_frames);
     if (params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
         stream->bufsize_frames -= stream->bufsize_frames % stream->period_frames;
     size = stream->bufsize_frames * params->fmt->nBlockAlign;
@@ -420,6 +436,7 @@ static void reopen_device(struct aaudio_stream *stream)
     stream->dev = NULL;
     stream->in_dev_frames = 0;
     if (open_device(stream) != AAUDIO_OK) return;
+    size_device_buffer(stream);
     if (stream->playing) AAudioStream_requestStart(stream->dev);
 }
 
@@ -445,10 +462,10 @@ static void aaudio_write_data(struct aaudio_stream *stream)
     stream->held_frames -= advanced;
     stream->in_dev_frames = in_dev_frames;
 
-    write_limit = 0;
-    while (write_limit + in_dev_frames < stream->period_frames * 3)
-        write_limit += stream->period_frames;
-    if (write_limit == 0 || stream->held_frames == stream->in_dev_frames)
+    if (in_dev_frames >= stream->dev_queue_frames)
+        return;
+    write_limit = stream->dev_queue_frames - in_dev_frames;
+    if (stream->held_frames == stream->in_dev_frames)
         return;
 
     write_offs_frames = (stream->lcl_offs_frames + stream->in_dev_frames) % stream->bufsize_frames;
@@ -532,7 +549,12 @@ static NTSTATUS aaudio_start(void *args)
         return aaudio_unlock_result(stream, &params->result, AUDCLNT_E_NOT_STOPPED);
 
     if(stream->dev)
-        AAudioStream_requestStart(stream->dev);
+    {
+        aaudio_result_t result = AAudioStream_requestStart(stream->dev);
+        if (result != AAUDIO_OK)
+            ERR("start failed: %s\n", AAudio_convertResultToText(result));
+        TRACE("started, state %d\n", AAudioStream_getState(stream->dev));
+    }
     stream->playing = TRUE;
     if (!stream->timer_thread) create_unix_thread( &stream->timer_thread, name, aaudio_timer_loop, stream );
 
