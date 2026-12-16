@@ -940,6 +940,11 @@ static void wined3d_render_target_view_vk_cs_init(void *object)
         vk_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (resource->bind_flags & WINED3D_BIND_DEPTH_STENCIL)
         vk_usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (!vk_usage)
+    {
+        TRACE("The image is not an attachment; clears go through vk_blitter_clear_by_upload().\n");
+        return;
+    }
 
     context = context_acquire(resource->device, NULL, 0);
     view_vk->vk_image_view = wined3d_view_vk_create_vk_image_view(wined3d_context_vk(context),

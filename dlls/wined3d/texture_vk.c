@@ -1161,6 +1161,53 @@ static void vk_blitter_destroy(struct wined3d_blitter *blitter, struct wined3d_c
     free(blitter);
 }
 
+/* A non-attachment image (a DirectDraw surface without DDSCAPS_3DDEVICE) is cleared by upload. */
+static void vk_blitter_clear_by_upload(struct wined3d_context_vk *context_vk, struct wined3d_rendertarget_view *view,
+        unsigned int rect_count, const RECT *clear_rects, const RECT *draw_rect, const struct wined3d_color *colour)
+{
+    struct wined3d_texture *texture = texture_from_resource(view->resource);
+    const struct wined3d_format *format = view->resource->format;
+    struct wined3d_const_bo_address bo_addr = {0};
+    struct wined3d_map_desc map;
+    struct wined3d_box box;
+    unsigned int i;
+    RECT r;
+
+    if (view->format->id != format->id || view->layer_count > 1 || (format->attrs & WINED3D_FORMAT_ATTR_BLOCKS))
+    {
+        FIXME("Clearing view format %s, %u layers of a %s non-attachment image is not implemented.\n",
+                debug_d3dformat(view->format->id), view->layer_count, debug_d3dformat(format->id));
+        return;
+    }
+
+    for (i = 0; i < rect_count; ++i)
+    {
+        r.left = max(clear_rects[i].left, draw_rect->left);
+        r.top = max(clear_rects[i].top, draw_rect->top);
+        r.right = min(min(clear_rects[i].right, draw_rect->right), (LONG)view->width);
+        r.bottom = min(min(clear_rects[i].bottom, draw_rect->bottom), (LONG)view->height);
+        if (r.left >= r.right || r.top >= r.bottom)
+            continue;
+
+        wined3d_box_set(&box, 0, 0, r.right - r.left, r.bottom - r.top, 0, 1);
+        map.row_pitch = box.right * format->byte_count;
+        map.slice_pitch = map.row_pitch * box.bottom;
+        if (!(map.data = malloc(map.slice_pitch)))
+        {
+            ERR("Failed to allocate %u bytes for a clear.\n", map.slice_pitch);
+            return;
+        }
+        wined3d_resource_memory_colour_fill(view->resource, &map, colour, &box, true);
+        bo_addr.addr = map.data;
+        wined3d_texture_vk_upload_data(&context_vk->c, &bo_addr, format, &box, map.row_pitch, map.slice_pitch,
+                texture, view->sub_resource_idx, WINED3D_LOCATION_TEXTURE_RGB, r.left, r.top, 0);
+        free(map.data);
+    }
+
+    wined3d_rendertarget_view_validate_location(view, WINED3D_LOCATION_TEXTURE_RGB);
+    wined3d_rendertarget_view_invalidate_location(view, ~WINED3D_LOCATION_TEXTURE_RGB);
+}
+
 static void vk_blitter_clear_rendertargets(struct wined3d_context_vk *context_vk, unsigned int rt_count,
         const struct wined3d_fb_state *fb, unsigned int rect_count, const RECT *clear_rects, const RECT *draw_rect,
         uint32_t flags, const struct wined3d_color *colour, float depth, unsigned int stencil)
@@ -1226,6 +1273,12 @@ static void vk_blitter_clear_rendertargets(struct wined3d_context_vk *context_vk
         else
         {
             wined3d_rendertarget_view_load_location(view, &context_vk->c, view->resource->draw_binding);
+        }
+
+        if (!(view->resource->bind_flags & WINED3D_BIND_RENDER_TARGET))
+        {
+            vk_blitter_clear_by_upload(context_vk, view, rect_count, clear_rects, draw_rect, colour);
+            continue;
         }
         wined3d_rendertarget_view_validate_location(view, view->resource->draw_binding);
         wined3d_rendertarget_view_invalidate_location(view, ~view->resource->draw_binding);
