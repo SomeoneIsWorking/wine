@@ -77,6 +77,7 @@ static const WCHAR noW[] = {'N','o',0};
 static const WCHAR modesW[] = {'M','o','d','e','s',0};
 static const WCHAR mode_countW[] = {'M','o','d','e','C','o','u','n','t',0};
 static const WCHAR dpiW[] = {'D','p','i',0};
+static const WCHAR mode_dpiW[] = {'M','o','d','e','D','p','i',0};
 static const WCHAR depthW[] = {'D','e','p','t','h',0};
 static const WCHAR physicalW[] = {'P','h','y','s','i','c','a','l',0};
 
@@ -591,6 +592,8 @@ static BOOL source_get_current_settings( const struct source *source, DEVMODEW *
 
 static BOOL source_set_current_settings( const struct source *source, const DEVMODEW *mode )
 {
+    /* the DPI the setting thread draws at, which a virtual desktop runs the mode at */
+    UINT mode_dpi = get_thread_dpi().num;
     HANDLE mutex;
     HKEY hkey;
     BOOL ret;
@@ -602,6 +605,8 @@ static BOOL source_set_current_settings( const struct source *source, const DEVM
     {
         ret = write_source_mode( hkey, ENUM_CURRENT_SETTINGS, mode );
         if (ret) set_reg_value( hkey, depthW, REG_DWORD, &mode->dmBitsPerPel, sizeof(mode->dmBitsPerPel) );
+        if (!mode_dpi) mode_dpi = USER_DEFAULT_SCREEN_DPI;  /* per-monitor aware: 100% scale */
+        if (ret) set_reg_value( hkey, mode_dpiW, REG_DWORD, &mode_dpi, sizeof(mode_dpi) );
         NtClose( hkey );
     }
 
@@ -2813,10 +2818,15 @@ static BOOL add_virtual_source( struct device_manager_ctx *ctx )
         current.dmPelsHeight = initial.dmPelsHeight;
     }
 
-    /* an application-set mode runs at 100% scale, so its coordinates match the mode it renders at */
+    /* an application-set mode runs at the setter's DPI, so its coordinates match the mode it renders at */
     if (current.dmPelsWidth != initial.dmPelsWidth || current.dmPelsHeight != initial.dmPelsHeight)
     {
-        source->dpi = USER_DEFAULT_SCREEN_DPI;
+        char buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(DWORD)])];
+        KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
+
+        if (query_reg_value( source->key, mode_dpiW, value, sizeof(buffer) ) && value->Type == REG_DWORD)
+            source->dpi = *(const DWORD *)value->Data;
+        else source->dpi = USER_DEFAULT_SCREEN_DPI;
         set_reg_value( source->key, dpiW, REG_DWORD, &source->dpi, sizeof(source->dpi) );
     }
 
