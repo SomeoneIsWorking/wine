@@ -556,13 +556,15 @@ NTSTATUS WINAPI wow64_NtProtectVirtualMemory( UINT *args )
     void *addr = ULongToPtr( *addr32 );
     SIZE_T size = *size32;
     BOOL is_current = RtlIsCurrentProcess( process );
+    ULONG old;
     NTSTATUS status;
 
     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualProtect,
                                                       addr, size, 2, new_prot, 0 );
     else if (pBTCpuNotifyMemoryProtect) pBTCpuNotifyMemoryProtect( addr, size, new_prot, FALSE, 0 );
 
-    status = NtProtectVirtualMemory( process, &addr, &size, new_prot, old_prot );
+    /* stored below, where a fault on a page the emulator write-protected reaches its handler */
+    status = NtProtectVirtualMemory( process, &addr, &size, new_prot, old_prot ? &old : NULL );
 
     if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualProtect,
                                                       addr, size, 2, new_prot, status );
@@ -570,6 +572,7 @@ NTSTATUS WINAPI wow64_NtProtectVirtualMemory( UINT *args )
 
     if (!status)
     {
+        *old_prot = old;
         put_addr( addr32, addr );
         put_size( size32, size );
     }
