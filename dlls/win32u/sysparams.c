@@ -2813,6 +2813,13 @@ static BOOL add_virtual_source( struct device_manager_ctx *ctx )
         current.dmPelsHeight = initial.dmPelsHeight;
     }
 
+    /* an application-set mode runs at 100% scale, so its coordinates match the mode it renders at */
+    if (current.dmPelsWidth != initial.dmPelsWidth || current.dmPelsHeight != initial.dmPelsHeight)
+    {
+        source->dpi = USER_DEFAULT_SCREEN_DPI;
+        set_reg_value( source->key, dpiW, REG_DWORD, &source->dpi, sizeof(source->dpi) );
+    }
+
     monitor.rc_monitor.right = current.dmPelsWidth;
     monitor.rc_monitor.bottom = current.dmPelsHeight;
     monitor.rc_work.right = current.dmPelsWidth;
