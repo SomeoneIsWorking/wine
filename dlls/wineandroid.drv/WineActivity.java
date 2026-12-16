@@ -537,6 +537,7 @@ public class WineActivity extends Activity
                     else if (was_visible && (style & WS_VISIBLE) == 0) remove_view_from_parent();
                     else if (visible && (flags & SWP_NOZORDER) == 0) sync_views_zorder();
                 }
+                else if (this == desktop_window) top_view.fit_desktop();
             }
 
             if (client_group != null)
@@ -802,6 +803,27 @@ public class WineActivity extends Activity
         {
             Log.i( LOGTAG, String.format( "desktop size %dx%d", width, height ));
             wine_desktop_changed( width, height );
+            fit_desktop();
+        }
+
+        // Fits a desktop resized by a mode change to the screen; Android maps input through the same transform
+        public void fit_desktop()
+        {
+            if (desktop_window == null || desktop_window.window_group == null) return;
+            int width = desktop_window.visible_rect.width();
+            int height = desktop_window.visible_rect.height();
+            if (width <= 0 || height <= 0 || getWidth() <= 0 || getHeight() <= 0) return;
+
+            float scale = Math.min( (float)getWidth() / width, (float)getHeight() / height );
+            View group = desktop_window.window_group;
+            group.setPivotX( 0 );
+            group.setPivotY( 0 );
+            group.setScaleX( scale );
+            group.setScaleY( scale );
+            group.setTranslationX( (getWidth() - width * scale) / 2 );
+            group.setTranslationY( (getHeight() - height * scale) / 2 );
+            Log.i( LOGTAG, String.format( Locale.ROOT, "desktop %dx%d fit to %dx%d scale %.4f",
+                                          width, height, getWidth(), getHeight(), scale ));
         }
 
         @Override
