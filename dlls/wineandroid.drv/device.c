@@ -26,7 +26,6 @@
 
 #include "config.h"
 
-#include <assert.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -43,6 +42,7 @@
 #include "winioctl.h"
 #include "ddk/wdm.h"
 #include "android.h"
+#include "buffer_cache.h"
 #include "wine/server.h"
 #include "wine/debug.h"
 
@@ -106,13 +106,11 @@ enum android_ioctl
     NB_IOCTLS
 };
 
-#define NB_CACHED_BUFFERS 4
-
 /* data about the native window in the context of the Java process */
 struct native_win_data
 {
     struct ANativeWindow       *parent;
-    struct AHardwareBuffer *buffers[NB_CACHED_BUFFERS];
+    struct buffer_cache         buffers;
     HWND                        hwnd;
     BOOL                        opengl;
     int                         generation;
@@ -127,7 +125,6 @@ struct native_win_data
     int                         dataspace;
     int                         transform;
     int                         scaling_mode;
-    int                         buffer_lru[NB_CACHED_BUFFERS];
     AImageReader               *offscreen;  /* consumer of an opengl client until its view has a surface */
 };
 
@@ -140,7 +137,7 @@ struct native_win_wrapper
         struct AHardwareBuffer   *self;
         int                       buffer_id;
         int                       generation;
-    } buffers[NB_CACHED_BUFFERS];
+    } buffers[BUFFER_CACHE_SIZE];
     struct AHardwareBuffer       *locked_buffer;
     HWND                          hwnd;
     BOOL                          opengl;
@@ -321,76 +318,49 @@ static AHardwareBuffer *ahb_from_anwb( struct native_win_wrapper *win, struct AN
 
     if (win)
     {
-        for (i = 0; i < NB_CACHED_BUFFERS; ++i)
+        for (i = 0; i < BUFFER_CACHE_SIZE; ++i)
         {
             if (win->buffers[i].self != ahb) continue;
 
             if (buffer_id) *buffer_id = win->buffers[i].buffer_id;
             if (generation) *generation = win->buffers[i].generation;
-            break;
+            return ahb;
         }
+        ERR( "%p buffer %p is not in the window's cache\n", win->hwnd, buffer );
+        return NULL;
     }
 
     return ahb;
 }
 
-/* insert a buffer index at the head of the LRU list */
-static void insert_buffer_lru( struct native_win_data *win, int index )
-{
-    unsigned int i;
-
-    for (i = 0; i < NB_CACHED_BUFFERS; i++)
-    {
-        if (win->buffer_lru[i] == index) break;
-        if (win->buffer_lru[i] == -1) break;
-    }
-
-    assert( i < NB_CACHED_BUFFERS );
-    memmove( win->buffer_lru + 1, win->buffer_lru, i * sizeof(win->buffer_lru[0]) );
-    win->buffer_lru[0] = index;
-}
-
 static int register_buffer( struct native_win_data *win, struct AHardwareBuffer *buffer, int *is_new )
 {
-    unsigned int i;
+    void *evicted;
+    int id = buffer_cache_register( &win->buffers, buffer, is_new, &evicted );
 
-    *is_new = 0;
-    for (i = 0; i < NB_CACHED_BUFFERS; i++)
+    if (evicted)
     {
-        if (win->buffers[i] == buffer) goto done;
-        if (!win->buffers[i]) break;
+        LOG( TRACE, "%p %p evicting buffer %p id %d from cache\n", win->hwnd, win->parent, evicted, id );
+        pAHardwareBuffer_release( evicted );
     }
-
-    if (i == NB_CACHED_BUFFERS)
+    if (*is_new)
     {
-        /* reuse the least recently used buffer */
-        i = win->buffer_lru[NB_CACHED_BUFFERS - 1];
-        assert( i < NB_CACHED_BUFFERS );
-
-        LOG( TRACE, "%p %p evicting buffer %p id %d from cache\n",
-               win->hwnd, win->parent, win->buffers[i], i );
-        pAHardwareBuffer_release(win->buffers[i]);
+        pAHardwareBuffer_acquire( buffer );
+        LOG( TRACE, "%p %p %p -> %d\n", win->hwnd, win->parent, buffer, id );
     }
-
-    win->buffers[i] = buffer;
-
-    pAHardwareBuffer_acquire(buffer);
-    *is_new = 1;
-    LOG( TRACE, "%p %p %p -> %d\n", win->hwnd, win->parent, buffer, i );
-
-done:
-    insert_buffer_lru( win, i );
-    return i;
+    return id;
 }
 
 static struct ANativeWindowBuffer *get_registered_buffer( struct native_win_data *win, int id )
 {
-    if (id < 0 || id >= NB_CACHED_BUFFERS || !win->buffers[id])
+    struct AHardwareBuffer *buffer = buffer_cache_get( &win->buffers, id );
+
+    if (!buffer)
     {
         LOG( ERR, "unknown buffer %d for %p %p\n", id, win->hwnd, win->parent );
         return NULL;
     }
-    return anwb_from_ahb(win->buffers[id]);
+    return anwb_from_ahb( buffer );
 }
 
 static void release_native_window( struct native_win_data *data )
@@ -398,12 +368,12 @@ static void release_native_window( struct native_win_data *data )
     unsigned int i;
 
     if (data->parent) pANativeWindow_release( data->parent );
-    for (i = 0; i < NB_CACHED_BUFFERS; i++)
+    for (i = 0; i < BUFFER_CACHE_SIZE; i++)
     {
-        if (data->buffers[i]) pAHardwareBuffer_release(data->buffers[i]);
-        data->buffer_lru[i] = -1;
+        struct AHardwareBuffer *buffer = buffer_cache_get( &data->buffers, i );
+        if (buffer) pAHardwareBuffer_release( buffer );
     }
-    memset( data->buffers, 0, sizeof(data->buffers) );
+    buffer_cache_init( &data->buffers );
     if (data->offscreen) pAImageReader_delete( data->offscreen );
     data->offscreen = NULL;
 }
@@ -419,7 +389,7 @@ static void free_native_win_data( struct native_win_data *data )
 
 static struct native_win_data *create_native_win_data( HWND hwnd, BOOL opengl )
 {
-    unsigned int i, idx = data_map_idx( hwnd, opengl );
+    unsigned int idx = data_map_idx( hwnd, opengl );
     struct native_win_data *data = data_map[idx];
 
     if (data)
@@ -433,7 +403,7 @@ static struct native_win_data *create_native_win_data( HWND hwnd, BOOL opengl )
     if (!opengl) data->api = NATIVE_WINDOW_API_CPU;
     data->buffer_format = PF_BGRA_8888;
     data_map[idx] = data;
-    for (i = 0; i < NB_CACHED_BUFFERS; i++) data->buffer_lru[i] = -1;
+    buffer_cache_init( &data->buffers );
     return data;
 }
 
@@ -1218,7 +1188,7 @@ static int dequeueBuffer( struct ANativeWindow *window, struct ANativeWindowBuff
     if (ret) return ret;
     if (size < sizeof(res)) return -EINVAL;
 
-    if (res.buffer_id < 0 || res.buffer_id >= NB_CACHED_BUFFERS) return -EINVAL;
+    if (res.buffer_id < 0 || res.buffer_id >= BUFFER_CACHE_SIZE) return -EINVAL;
 
     if (buffer_fd != -1)
     {
