@@ -436,9 +436,8 @@ BOOL wined3d_resource_is_offscreen(struct wined3d_resource *resource)
     if (!(swapchain = texture_from_resource(resource)->swapchain))
         return TRUE;
 
-    /* The front buffer is always onscreen */
     if (resource == &swapchain->front_buffer->resource)
-        return FALSE;
+        return swapchain->swapchain_ops->offscreen_front_buffer;
 
     return TRUE;
 }

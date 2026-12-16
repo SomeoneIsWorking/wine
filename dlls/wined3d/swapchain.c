@@ -702,6 +702,7 @@ static const struct wined3d_swapchain_ops swapchain_gl_ops =
 {
     swapchain_gl_present,
     swapchain_frontbuffer_updated,
+    false,
 };
 
 static bool wined3d_swapchain_vk_present_mode_supported(struct wined3d_swapchain_vk *swapchain_vk,
@@ -1099,9 +1100,9 @@ static void wined3d_swapchain_vk_set_swap_interval(struct wined3d_swapchain_vk *
 }
 
 static VkResult wined3d_swapchain_vk_blit(struct wined3d_swapchain_vk *swapchain_vk,
-        struct wined3d_context_vk *context_vk, const RECT *src_rect, const RECT *dst_rect, unsigned int swap_interval)
+        struct wined3d_context_vk *context_vk, struct wined3d_texture_vk *src_texture_vk,
+        const RECT *src_rect, const RECT *dst_rect, unsigned int swap_interval)
 {
-    struct wined3d_texture_vk *back_buffer_vk = wined3d_texture_vk(swapchain_vk->s.back_buffers[0]);
     struct wined3d_device_vk *device_vk = wined3d_device_vk(swapchain_vk->s.device);
     const struct wined3d_swapchain_desc *desc = &swapchain_vk->s.state.desc;
     const struct wined3d_vk_info *vk_info = context_vk->vk_info;
@@ -1122,8 +1123,9 @@ static VkResult wined3d_swapchain_vk_blit(struct wined3d_swapchain_vk *swapchain
 
     static const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 
-    TRACE("swapchain_vk %p, context_vk %p, src_rect %s, dst_rect %s, swap_interval %u.\n",
-            swapchain_vk, context_vk, wine_dbgstr_rect(src_rect), wine_dbgstr_rect(dst_rect), swap_interval);
+    TRACE("swapchain_vk %p, context_vk %p, src_texture_vk %p, src_rect %s, dst_rect %s, swap_interval %u.\n",
+            swapchain_vk, context_vk, src_texture_vk, wine_dbgstr_rect(src_rect), wine_dbgstr_rect(dst_rect),
+            swap_interval);
 
     wined3d_swapchain_vk_set_swap_interval(swapchain_vk, swap_interval);
     if (!swapchain_vk->vk_swapchain)
@@ -1162,19 +1164,19 @@ static VkResult wined3d_swapchain_vk_blit(struct wined3d_swapchain_vk *swapchain
 
     wined3d_context_vk_image_barrier(context_vk, vk_command_buffer,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            vk_access_mask_from_bind_flags(back_buffer_vk->t.resource.bind_flags),
+            vk_access_mask_from_bind_flags(src_texture_vk->t.resource.bind_flags),
             VK_ACCESS_TRANSFER_READ_BIT,
-            back_buffer_vk->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            back_buffer_vk->image.vk_image, &vk_range);
+            src_texture_vk->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            src_texture_vk->image.vk_image, &vk_range);
 
-    src_vk_image = back_buffer_vk->image.vk_image;
+    src_vk_image = src_texture_vk->image.vk_image;
     /* vkCmdBlitImage() takes single-sampled sources only. */
-    if (wined3d_resource_get_sample_count(&back_buffer_vk->t.resource) > 1)
+    if (wined3d_resource_get_sample_count(&src_texture_vk->t.resource) > 1)
     {
         wined3d_init_vk_image_info(&resolved_desc, VK_IMAGE_TYPE_2D,
                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                wined3d_format_vk(back_buffer_vk->t.resource.format)->vk_format,
-                back_buffer_vk->t.resource.width, back_buffer_vk->t.resource.height, 1);
+                wined3d_format_vk(src_texture_vk->t.resource.format)->vk_format,
+                src_texture_vk->t.resource.width, src_texture_vk->t.resource.height, 1);
         if (!wined3d_context_vk_create_image(context_vk, &resolved_desc, &resolved))
         {
             ERR("Failed to create the resolve image.\n");
@@ -1198,7 +1200,7 @@ static VkResult wined3d_swapchain_vk_blit(struct wined3d_swapchain_vk *swapchain
         resolve.dstOffset = resolve.srcOffset;
         resolve.extent = resolved_desc.extent;
         VK_CALL(vkCmdResolveImage(vk_command_buffer,
-                back_buffer_vk->image.vk_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                src_texture_vk->image.vk_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 resolved.vk_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &resolve));
 
         wined3d_context_vk_image_barrier(context_vk, vk_command_buffer,
@@ -1240,24 +1242,25 @@ static VkResult wined3d_swapchain_vk_blit(struct wined3d_swapchain_vk *swapchain
             swapchain_vk->vk_images[image_idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             1, &blit, filter));
 
-    wined3d_context_vk_reference_texture(context_vk, back_buffer_vk);
+    wined3d_context_vk_reference_texture(context_vk, src_texture_vk);
     wined3d_context_vk_image_barrier(context_vk, vk_command_buffer,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
             VK_ACCESS_TRANSFER_WRITE_BIT, 0,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
             swapchain_vk->vk_images[image_idx], &vk_range);
 
-    if (desc->swap_effect == WINED3D_SWAP_EFFECT_DISCARD || desc->swap_effect == WINED3D_SWAP_EFFECT_FLIP_DISCARD)
+    if (&src_texture_vk->t == swapchain_vk->s.back_buffers[0] && (desc->swap_effect == WINED3D_SWAP_EFFECT_DISCARD
+            || desc->swap_effect == WINED3D_SWAP_EFFECT_FLIP_DISCARD))
         vk_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     else
         vk_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     wined3d_context_vk_image_barrier(context_vk, vk_command_buffer,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             VK_ACCESS_TRANSFER_READ_BIT,
-            vk_access_mask_from_bind_flags(back_buffer_vk->t.resource.bind_flags),
-            vk_layout, back_buffer_vk->layout,
-            back_buffer_vk->image.vk_image, &vk_range);
-    back_buffer_vk->bind_mask = 0;
+            vk_access_mask_from_bind_flags(src_texture_vk->t.resource.bind_flags),
+            vk_layout, src_texture_vk->layout,
+            src_texture_vk->image.vk_image, &vk_range);
+    src_texture_vk->bind_mask = 0;
 
     swapchain_vk->vk_semaphores[present_idx].command_buffer_id = context_vk->current_command_buffer.id;
     wined3d_context_vk_submit_command_buffer(context_vk,
@@ -1332,56 +1335,134 @@ static void wined3d_swapchain_vk_rotate(struct wined3d_swapchain *swapchain, str
     device_invalidate_state(swapchain->device, STATE_FRAMEBUFFER);
 }
 
+static void wined3d_swapchain_vk_show(struct wined3d_swapchain_vk *swapchain_vk,
+        struct wined3d_context_vk *context_vk, struct wined3d_texture_vk *src_texture_vk,
+        const RECT *src_rect, const RECT *dst_rect, unsigned int swap_interval)
+{
+    VkResult vr;
+    HRESULT hr;
+
+    if (!(vr = wined3d_swapchain_vk_blit(swapchain_vk, context_vk, src_texture_vk, src_rect, dst_rect, swap_interval)))
+        return;
+
+    if (vr != VK_ERROR_OUT_OF_DATE_KHR && vr != VK_SUBOPTIMAL_KHR)
+    {
+        ERR("Failed to blit image, vr %s.\n", wined3d_debug_vkresult(vr));
+        return;
+    }
+
+    if (FAILED(hr = wined3d_swapchain_vk_recreate(swapchain_vk)))
+        ERR("Failed to recreate swapchain, hr %#lx.\n", hr);
+    else if (vr == VK_ERROR_OUT_OF_DATE_KHR && (vr = wined3d_swapchain_vk_blit(
+            swapchain_vk, context_vk, src_texture_vk, src_rect, dst_rect, swap_interval)))
+        ERR("Failed to blit image, vr %s.\n", wined3d_debug_vkresult(vr));
+}
+
+/* After a present the front buffer holds what was presented where it was presented, in screen
+ * coordinates as a window's drawable would. */
+static void wined3d_swapchain_vk_keep_front_buffer(struct wined3d_swapchain *swapchain,
+        struct wined3d_context_vk *context_vk, const RECT *src_rect, const RECT *dst_rect)
+{
+    struct wined3d_texture *back_buffer = swapchain->back_buffers[0];
+    struct wined3d_texture *front_buffer = swapchain->front_buffer;
+    struct wined3d_blitter *blitter = swapchain->device->blitter;
+    RECT front_rect, screen_rect, src;
+    DWORD locations;
+
+    screen_rect = *dst_rect;
+    if (swapchain->state.desc.windowed)
+        MapWindowPoints(swapchain->win_handle, NULL, (POINT *)&screen_rect, 2);
+    SetRect(&front_rect, 0, 0, front_buffer->resource.width, front_buffer->resource.height);
+    if (!IntersectRect(&front_rect, &front_rect, &screen_rect))
+        return;
+
+    src = *src_rect;
+    if (!EqualRect(&front_rect, &screen_rect))
+    {
+        if (src.right - src.left != screen_rect.right - screen_rect.left
+                || src.bottom - src.top != screen_rect.bottom - screen_rect.top)
+        {
+            FIXME("Scaled present partly outside the front buffer, %s.\n", wine_dbgstr_rect(&screen_rect));
+            return;
+        }
+        OffsetRect(&src, front_rect.left - screen_rect.left, front_rect.top - screen_rect.top);
+        src.right = src.left + front_rect.right - front_rect.left;
+        src.bottom = src.top + front_rect.bottom - front_rect.top;
+    }
+
+    locations = blitter->ops->blitter_blit(blitter, WINED3D_BLIT_OP_COLOR_BLIT, &context_vk->c,
+            back_buffer, 0, back_buffer->resource.draw_binding, &src,
+            front_buffer, 0, WINED3D_LOCATION_TEXTURE_RGB, &front_rect, NULL, WINED3D_TEXF_LINEAR, NULL);
+    wined3d_texture_validate_location(front_buffer, 0, locations);
+    wined3d_texture_invalidate_location(front_buffer, 0, ~locations);
+}
+
 static void swapchain_vk_present(struct wined3d_swapchain *swapchain, const RECT *src_rect,
         const RECT *dst_rect, unsigned int swap_interval, uint32_t flags)
 {
     struct wined3d_swapchain_vk *swapchain_vk = wined3d_swapchain_vk(swapchain);
     struct wined3d_texture *back_buffer = swapchain->back_buffers[0];
     struct wined3d_context_vk *context_vk;
-    VkResult vr;
-    HRESULT hr;
 
     context_vk = wined3d_context_vk(context_acquire(swapchain->device, back_buffer, 0));
 
-    if (!swapchain_vk->vk_swapchain || swapchain_present_is_partial_copy(swapchain, dst_rect))
-    {
-        swapchain_blit_gdi(swapchain, &context_vk->c, src_rect, dst_rect);
-    }
-    else
-    {
-        wined3d_texture_load_location(back_buffer, 0, &context_vk->c, back_buffer->resource.draw_binding);
+    wined3d_texture_load_location(back_buffer, 0, &context_vk->c, back_buffer->resource.draw_binding);
+    wined3d_swapchain_vk_keep_front_buffer(swapchain, context_vk, src_rect, dst_rect);
 
-        if ((vr = wined3d_swapchain_vk_blit(swapchain_vk, context_vk, src_rect, dst_rect, swap_interval)))
-        {
-            if (vr == VK_ERROR_OUT_OF_DATE_KHR || vr == VK_SUBOPTIMAL_KHR)
-            {
-                if (FAILED(hr = wined3d_swapchain_vk_recreate(swapchain_vk)))
-                    ERR("Failed to recreate swapchain, hr %#lx.\n", hr);
-                else if (vr == VK_ERROR_OUT_OF_DATE_KHR && (vr = wined3d_swapchain_vk_blit(
-                        swapchain_vk, context_vk, src_rect, dst_rect, swap_interval)))
-                    ERR("Failed to blit image, vr %s.\n", wined3d_debug_vkresult(vr));
-            }
-            else
-            {
-                ERR("Failed to blit image, vr %s.\n", wined3d_debug_vkresult(vr));
-            }
-        }
-    }
+    if (!swapchain_vk->vk_swapchain || swapchain_present_is_partial_copy(swapchain, dst_rect))
+        swapchain_blit_gdi(swapchain, &context_vk->c, src_rect, dst_rect);
+    else
+        wined3d_swapchain_vk_show(swapchain_vk, context_vk, wined3d_texture_vk(back_buffer),
+                src_rect, dst_rect, swap_interval);
 
     wined3d_swapchain_vk_rotate(swapchain, context_vk);
-
-    wined3d_texture_validate_location(swapchain->front_buffer, 0, WINED3D_LOCATION_DRAWABLE);
-    wined3d_texture_invalidate_location(swapchain->front_buffer, 0, ~WINED3D_LOCATION_DRAWABLE);
 
     TRACE("Starting new frame.\n");
 
     context_release(&context_vk->c);
 }
 
+static void swapchain_vk_frontbuffer_updated(struct wined3d_swapchain *swapchain)
+{
+    struct wined3d_swapchain_vk *swapchain_vk = wined3d_swapchain_vk(swapchain);
+    const struct wined3d_swapchain_desc *desc = &swapchain->state.desc;
+    struct wined3d_texture *front_buffer = swapchain->front_buffer;
+    struct wined3d_context_vk *context_vk;
+    RECT src_rect, dst_rect;
+
+    SetRectEmpty(&swapchain->front_buffer_update);
+    if (!swapchain_vk->vk_swapchain)
+        return;
+
+    SetRect(&src_rect, 0, 0, front_buffer->resource.width, front_buffer->resource.height);
+    if (desc->windowed)
+    {
+        /* A windowed front buffer is the screen; the window shows its part of it. */
+        GetClientRect(swapchain->win_handle, &dst_rect);
+        MapWindowPoints(swapchain->win_handle, NULL, (POINT *)&dst_rect, 2);
+        IntersectRect(&src_rect, &src_rect, &dst_rect);
+        dst_rect = src_rect;
+        MapWindowPoints(NULL, swapchain->win_handle, (POINT *)&dst_rect, 2);
+    }
+    else
+    {
+        SetRect(&dst_rect, 0, 0, desc->backbuffer_width, desc->backbuffer_height);
+    }
+    if (IsRectEmpty(&src_rect))
+        return;
+
+    context_vk = wined3d_context_vk(context_acquire(swapchain->device, front_buffer, 0));
+    wined3d_texture_load_location(front_buffer, 0, &context_vk->c, WINED3D_LOCATION_TEXTURE_RGB);
+    wined3d_swapchain_vk_show(swapchain_vk, context_vk, wined3d_texture_vk(front_buffer),
+            &src_rect, &dst_rect, swapchain->swap_interval);
+    context_release(&context_vk->c);
+}
+
 static const struct wined3d_swapchain_ops swapchain_vk_ops =
 {
     swapchain_vk_present,
-    swapchain_frontbuffer_updated,
+    swapchain_vk_frontbuffer_updated,
+    true,
 };
 
 static void swapchain_gdi_frontbuffer_updated(struct wined3d_swapchain *swapchain)
@@ -1462,6 +1543,7 @@ static const struct wined3d_swapchain_ops swapchain_no3d_ops =
 {
     swapchain_gdi_present,
     swapchain_gdi_frontbuffer_updated,
+    false,
 };
 
 static void wined3d_swapchain_apply_sample_count_override(const struct wined3d_swapchain *swapchain,
@@ -1627,6 +1709,12 @@ static HRESULT swapchain_create_texture(struct wined3d_swapchain *swapchain,
     texture_desc.format = depth ? swapchain_desc->auto_depth_stencil_format : swapchain_desc->backbuffer_format;
     texture_desc.multisample_type = swapchain_desc->multisample_type;
     texture_desc.multisample_quality = swapchain_desc->multisample_quality;
+    if (front && swapchain->swapchain_ops->offscreen_front_buffer)
+    {
+        /* Presented, so it holds the resolved image. */
+        texture_desc.multisample_type = WINED3D_MULTISAMPLE_NONE;
+        texture_desc.multisample_quality = 0;
+    }
     texture_desc.usage = 0;
     if (!depth && (device->wined3d->flags & WINED3D_NO3D))
         texture_desc.usage |= WINED3DUSAGE_OWNDC;
@@ -1750,7 +1838,7 @@ static HRESULT wined3d_swapchain_init(struct wined3d_swapchain *swapchain, struc
         goto err;
     }
 
-    if (!(device->wined3d->flags & WINED3D_NO3D))
+    if (!(device->wined3d->flags & WINED3D_NO3D) && !swapchain_ops->offscreen_front_buffer)
     {
         wined3d_texture_validate_location(swapchain->front_buffer, 0, WINED3D_LOCATION_DRAWABLE);
         wined3d_texture_invalidate_location(swapchain->front_buffer, 0, ~WINED3D_LOCATION_DRAWABLE);
@@ -2200,7 +2288,7 @@ HRESULT CDECL wined3d_swapchain_resize_buffers(struct wined3d_swapchain *swapcha
             ERR("Something's still holding the front buffer (%p).\n", swapchain->front_buffer);
         swapchain->front_buffer = new_texture;
 
-        if (!(swapchain->device->wined3d->flags & WINED3D_NO3D))
+        if (!(swapchain->device->wined3d->flags & WINED3D_NO3D) && !swapchain->swapchain_ops->offscreen_front_buffer)
         {
             wined3d_texture_validate_location(swapchain->front_buffer, 0, WINED3D_LOCATION_DRAWABLE);
             wined3d_texture_invalidate_location(swapchain->front_buffer, 0, ~WINED3D_LOCATION_DRAWABLE);

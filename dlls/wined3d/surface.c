@@ -1428,6 +1428,18 @@ static bool sub_resource_is_on_cpu(const struct wined3d_texture *texture, unsign
     return false;
 }
 
+/* A front buffer that is not the window's drawable is shown by its swapchain after each write. */
+static void texture2d_blt_show_front_buffer(struct wined3d_texture *dst_texture, const RECT *dst_rect)
+{
+    struct wined3d_swapchain *swapchain = dst_texture->swapchain;
+
+    if (!swapchain || dst_texture != swapchain->front_buffer || !wined3d_resource_is_offscreen(&dst_texture->resource))
+        return;
+
+    swapchain->front_buffer_update = *dst_rect;
+    swapchain->swapchain_ops->swapchain_frontbuffer_updated(swapchain);
+}
+
 HRESULT texture2d_blt(struct wined3d_texture *dst_texture, unsigned int dst_sub_resource_idx,
         const struct wined3d_box *dst_box, struct wined3d_texture *src_texture, unsigned int src_sub_resource_idx,
         const struct wined3d_box *src_box, uint32_t flags, const struct wined3d_blt_fx *fx,
@@ -1594,6 +1606,7 @@ HRESULT texture2d_blt(struct wined3d_texture *dst_texture, unsigned int dst_sub_
         wined3d_texture_validate_location(dst_texture, dst_sub_resource_idx, WINED3D_LOCATION_CLEARED);
         wined3d_texture_invalidate_location(dst_texture, dst_sub_resource_idx, ~WINED3D_LOCATION_CLEARED);
         dst_sub_resource->clear_value.colour = src_sub_resource->clear_value.colour;
+        texture2d_blt_show_front_buffer(dst_texture, &dst_rect);
         return WINED3D_OK;
     }
     else if (sub_resource_is_on_cpu(src_texture, src_sub_resource_idx)
@@ -1618,6 +1631,7 @@ HRESULT texture2d_blt(struct wined3d_texture *dst_texture, unsigned int dst_sub_
                         context, dst_texture->resource.draw_binding);
                 context_release(context);
             }
+            texture2d_blt_show_front_buffer(dst_texture, &dst_rect);
             return WINED3D_OK;
         }
     }
@@ -1689,6 +1703,7 @@ HRESULT texture2d_blt(struct wined3d_texture *dst_texture, unsigned int dst_sub_
 
     wined3d_texture_validate_location(dst_texture, dst_sub_resource_idx, valid_locations);
     wined3d_texture_invalidate_location(dst_texture, dst_sub_resource_idx, ~valid_locations);
+    texture2d_blt_show_front_buffer(dst_texture, &dst_rect);
 
     return WINED3D_OK;
 

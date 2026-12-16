@@ -4101,6 +4101,8 @@ struct wined3d_swapchain_ops
     void (*swapchain_present)(struct wined3d_swapchain *swapchain,
             const RECT *src_rect, const RECT *dst_rect, unsigned int swap_interval, uint32_t flags);
     void (*swapchain_frontbuffer_updated)(struct wined3d_swapchain *swapchain);
+    /* The front buffer is a texture shown by presenting it, not the window's drawable. */
+    bool offscreen_front_buffer;
 };
 
 struct wined3d_swapchain
