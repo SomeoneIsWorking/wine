@@ -86,6 +86,8 @@ public class WineActivity extends Activity
         super.onCreate( savedInstanceState );
 
         requestWindowFeature( android.view.Window.FEATURE_NO_TITLE );
+        /* a game played with a controller gives no touch input to hold the screen on */
+        getWindow().addFlags( android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON );
         getWindow().setDecorFitsSystemWindows( false );
         getWindow().getAttributes().layoutInDisplayCutoutMode =
             android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
