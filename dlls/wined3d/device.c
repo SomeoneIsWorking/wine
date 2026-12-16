@@ -842,6 +842,7 @@ bool wined3d_device_vk_create_null_resources(struct wined3d_device_vk *device_vk
         struct wined3d_context_vk *context_vk)
 {
     struct wined3d_null_resources_vk *r = &device_vk->null_resources_vk;
+    VkBufferMemoryBarrier buffer_barrier;
     const struct wined3d_vk_info *vk_info;
     const struct wined3d_format *format;
     VkMemoryPropertyFlags memory_type;
@@ -867,6 +868,18 @@ bool wined3d_device_vk_create_null_resources(struct wined3d_device_vk *device_vk
     if (!wined3d_context_vk_create_bo(context_vk, 16, usage, memory_type, &r->bo))
         return false;
     VK_CALL(vkCmdFillBuffer(vk_command_buffer, r->bo.vk_buffer, r->bo.b.buffer_offset, r->bo.size, 0x00000000u));
+    buffer_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    buffer_barrier.pNext = NULL;
+    buffer_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    buffer_barrier.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT
+            | VK_ACCESS_SHADER_READ_BIT;
+    buffer_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    buffer_barrier.buffer = r->bo.vk_buffer;
+    buffer_barrier.offset = r->bo.b.buffer_offset;
+    buffer_barrier.size = r->bo.size;
+    VK_CALL(vkCmdPipelineBarrier(vk_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 1, &buffer_barrier, 0, NULL));
     r->buffer_info.buffer = r->bo.vk_buffer;
     r->buffer_info.offset = r->bo.b.buffer_offset;
     r->buffer_info.range = r->bo.size;
