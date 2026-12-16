@@ -119,6 +119,14 @@ struct native_win_data
     int                         api;
     int                         buffer_format;
     int                         swap_interval;
+    /* buffer queue settings the client made, replayed on a parent that replaces the current one */
+    size_t                      buffer_count;
+    int                         buffers_width;
+    int                         buffers_height;
+    uint64_t                    usage;
+    int                         dataspace;
+    int                         transform;
+    int                         scaling_mode;
     int                         buffer_lru[NB_CACHED_BUFFERS];
     AImageReader               *offscreen;  /* consumer of an opengl client until its view has a surface */
 };
@@ -436,6 +444,12 @@ static void set_native_window_parent( struct native_win_data *data, struct ANati
     if (data->api) win->perform( win, NATIVE_WINDOW_API_CONNECT, data->api );
     win->perform( win, NATIVE_WINDOW_SET_BUFFERS_FORMAT, data->buffer_format );
     win->setSwapInterval( win, data->swap_interval );
+    if (data->buffer_count) win->perform( win, NATIVE_WINDOW_SET_BUFFER_COUNT, data->buffer_count );
+    if (data->buffers_width) win->perform( win, NATIVE_WINDOW_SET_BUFFERS_DIMENSIONS, data->buffers_width, data->buffers_height );
+    if (data->usage) win->perform( win, NATIVE_WINDOW_SET_USAGE64, data->usage );
+    if (data->dataspace) win->perform( win, NATIVE_WINDOW_SET_BUFFERS_DATASPACE, data->dataspace );
+    if (data->transform) win->perform( win, NATIVE_WINDOW_SET_BUFFERS_TRANSFORM, data->transform );
+    if (data->scaling_mode) win->perform( win, NATIVE_WINDOW_SET_SCALING_MODE, data->scaling_mode );
 }
 
 static void drain_offscreen( void *context, AImageReader *reader )
@@ -758,10 +772,22 @@ static int perform_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size
         if (!ret) win_data->api = 0;
         break;
     case NATIVE_WINDOW_SET_USAGE:
+        ret = parent->perform( parent, res->operation, res->args[0] );
+        if (!ret) win_data->usage = (uint32_t)res->args[0];
+        break;
     case NATIVE_WINDOW_SET_BUFFERS_TRANSFORM:
+        ret = parent->perform( parent, res->operation, res->args[0] );
+        if (!ret) win_data->transform = res->args[0];
+        break;
     case NATIVE_WINDOW_SET_SCALING_MODE:
-    case NATIVE_WINDOW_SET_BUFFERS_STICKY_TRANSFORM:
+        ret = parent->perform( parent, res->operation, res->args[0] );
+        if (!ret) win_data->scaling_mode = res->args[0];
+        break;
     case NATIVE_WINDOW_SET_BUFFERS_DATASPACE:
+        ret = parent->perform( parent, res->operation, res->args[0] );
+        if (!ret) win_data->dataspace = res->args[0];
+        break;
+    case NATIVE_WINDOW_SET_BUFFERS_STICKY_TRANSFORM:
     case NATIVE_WINDOW_SET_SHARED_BUFFER_MODE:
     case NATIVE_WINDOW_SET_AUTO_REFRESH:
     case NATIVE_WINDOW_ENABLE_FRAME_TIMESTAMPS:
@@ -770,6 +796,9 @@ static int perform_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size
         ret = parent->perform( parent, res->operation, res->args[0] );
         break;
     case NATIVE_WINDOW_SET_USAGE64:
+        ret = parent->perform( parent, res->operation, (uint32_t)res->args[0] | ((uint64_t)res->args[1] << 32) );
+        if (!ret) win_data->usage = (uint32_t)res->args[0] | ((uint64_t)res->args[1] << 32);
+        break;
     case NATIVE_WINDOW_SET_DEQUEUE_TIMEOUT:
         ret = parent->perform( parent, res->operation, (uint32_t)res->args[0] | ((int64_t)res->args[1] << 32) );
         break;
@@ -801,8 +830,16 @@ static int perform_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size
     }
     case NATIVE_WINDOW_SET_BUFFER_COUNT:
         ret = parent->perform( parent, res->operation, (size_t)res->args[0] );
+        if (!ret) win_data->buffer_count = res->args[0];
         break;
     case NATIVE_WINDOW_SET_BUFFERS_DIMENSIONS:
+        ret = parent->perform( parent, res->operation, res->args[0], res->args[1] );
+        if (!ret)
+        {
+            win_data->buffers_width = res->args[0];
+            win_data->buffers_height = res->args[1];
+        }
+        break;
     case NATIVE_WINDOW_SET_BUFFERS_USER_DIMENSIONS:
         ret = parent->perform( parent, res->operation, res->args[0], res->args[1] );
         break;
