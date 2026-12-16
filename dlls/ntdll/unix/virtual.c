@@ -2773,6 +2773,50 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
 }
 
 
+#ifdef __ANDROID__
+/***********************************************************************
+ *           exec_section_written
+ *
+ * Android's SELinux denies execute on a private file mapping once it was written (execmod),
+ * so an executable section that relocations or ARM64X fixups write goes into anonymous memory.
+ */
+static BOOL exec_section_written( int fd, IMAGE_NT_HEADERS *nt, SIZE_T total_size,
+                                  const IMAGE_SECTION_HEADER *sections,
+                                  const IMAGE_SECTION_HEADER *target, SIZE_T map_size,
+                                  INT_PTR delta, BOOL arm64x )
+{
+    IMAGE_DATA_DIRECTORY *dir;
+    const IMAGE_SECTION_HEADER *sec = sections;
+    const IMAGE_BASE_RELOCATION *rel;
+    char *buffer;
+    BOOL written = FALSE;
+    ULONG i, pos;
+
+    if (!(target->Characteristics & IMAGE_SCN_MEM_EXECUTE)) return FALSE;
+    if (arm64x) return TRUE;
+    if (!delta) return FALSE;
+    if (!(dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_BASERELOC ))) return FALSE;
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++)
+        if (dir->VirtualAddress >= sec->VirtualAddress &&
+            dir->VirtualAddress - sec->VirtualAddress + dir->Size <= sec->SizeOfRawData) break;
+    if (i == nt->FileHeader.NumberOfSections) return TRUE;
+    if (!(buffer = malloc( dir->Size ))) return TRUE;
+    if (pread( fd, buffer, dir->Size, sec->PointerToRawData + dir->VirtualAddress - sec->VirtualAddress ) != dir->Size)
+        written = TRUE;
+    for (pos = 0; !written && pos + sizeof(*rel) <= dir->Size; pos += rel->SizeOfBlock)
+    {
+        rel = (const IMAGE_BASE_RELOCATION *)(buffer + pos);
+        if (rel->SizeOfBlock < sizeof(*rel)) break;
+        if (rel->SizeOfBlock > sizeof(*rel) && rel->VirtualAddress >= target->VirtualAddress &&
+            rel->VirtualAddress - target->VirtualAddress < map_size)
+            written = TRUE;
+    }
+    free( buffer );
+    return written;
+}
+#endif
+
+
 /***********************************************************************
  *           map_image_into_view
  *
@@ -2796,13 +2840,9 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     SIZE_T header_size, header_map_size, total_size = view->size;
     SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
     INT_PTR delta;
+    BOOL arm64x = FALSE;
 
     TRACE_(module)( "mapping PE file %s at %p-%p\n", debugstr_us(nt_name), ptr, ptr + total_size );
-
-#ifdef __ANDROID__
-    /* Android's SELinux denies execute on a private file mapping once it was written (execmod) */
-    removable = TRUE;
-#endif
 
     /* map the header */
 
@@ -2838,6 +2878,9 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         /* in that case Windows simply maps in the whole file */
 
         total_size = min( total_size, ROUND_SIZE( 0, st.st_size, page_mask ));
+#ifdef __ANDROID__
+        removable = TRUE;  /* the whole file is executable, see exec_section_written() */
+#endif
         if (map_file_into_view( view, fd, 0, total_size, 0, VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
                                 removable ) != STATUS_SUCCESS) goto done;
 
@@ -2858,12 +2901,20 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     }
 
 
+#ifdef __aarch64__
+    arm64x = image_info->machine == IMAGE_FILE_MACHINE_ARM64 &&
+             (machine == IMAGE_FILE_MACHINE_AMD64 ||
+              (!machine && main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64));
+#endif
+    delta = image_info->map_addr ? image_info->map_addr - image_info->base : 0;
+
     /* map all the sections */
 
     for (i = pos = 0; i < nt->FileHeader.NumberOfSections; i++)
     {
         static const SIZE_T sector_align = 0x1ff;
         SIZE_T map_size, file_start, file_size, end;
+        BOOL sec_removable = removable;
 
         if (!sec[i].Misc.VirtualSize)
             map_size = ROUND_SIZE( 0, sec[i].SizeOfRawData, align_mask );
@@ -2921,6 +2972,11 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
 
         if (!sec[i].PointerToRawData || !file_size) continue;
 
+#ifdef __ANDROID__
+        if (exec_section_written( fd, nt, total_size, sec, &sec[i], map_size, delta, arm64x ))
+            sec_removable = TRUE;
+#endif
+
         /* Note: if the section is not aligned properly map_file_into_view will magically
          *       fall back to read(), so we don't need to check anything here.
          */
@@ -2930,7 +2986,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
             end < file_start ||
             map_file_into_view( view, fd, sec[i].VirtualAddress, file_size, file_start,
                                 VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
-                                removable ) != STATUS_SUCCESS)
+                                sec_removable ) != STATUS_SUCCESS)
         {
             ERR_(module)( "Could not map %s section %.8s, file probably truncated\n",
                           debugstr_us(nt_name), sec[i].Name );
@@ -2951,9 +3007,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
 #ifdef __aarch64__
     if ((dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG )))
     {
-        if (image_info->machine == IMAGE_FILE_MACHINE_ARM64 &&
-            (machine == IMAGE_FILE_MACHINE_AMD64 ||
-             (!machine && main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64)))
+        if (arm64x)
         {
             update_arm64x_mapping( view, nt, dir, sec );
             /* reload changed machine from NT header */
@@ -2971,7 +3025,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
 
     /* relocate to dynamic base */
 
-    if (image_info->map_addr && (delta = image_info->map_addr - image_info->base))
+    if (delta)
     {
         TRACE_(module)( "relocating %s dynamic base %lx -> %lx mapped at %p\n", debugstr_us(nt_name),
                         (ULONG_PTR)image_info->base, (ULONG_PTR)image_info->map_addr, ptr );
