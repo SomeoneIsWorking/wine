@@ -54,6 +54,9 @@ struct aaudio_stream
     UINT32 period_frames, bufsize_frames, held_frames, tmp_buffer_frames, in_dev_frames;
     UINT32 lcl_offs_frames; /* offs into local_buffer where valid data starts */
     UINT32 dev_queue_frames; /* the device's buffer size; it starts playing once this many are queued */
+    BOOL dev_primed; /* the device's buffer was filled since it was opened, flushed or last stalled */
+    INT64 dev_read_frames; /* the device's read position at the last pass */
+    UINT32 dev_idle_frames; /* how long that position has stood still */
     REFERENCE_TIME period;
 
     BYTE *local_buffer, *tmp_buffer;
@@ -435,23 +438,78 @@ static void reopen_device(struct aaudio_stream *stream)
     AAudioStream_close(stream->dev);
     stream->dev = NULL;
     stream->in_dev_frames = 0;
+    stream->dev_primed = FALSE;
     if (open_device(stream) != AAUDIO_OK) return;
     size_device_buffer(stream);
     if (stream->playing) AAudioStream_requestStart(stream->dev);
 }
 
+/* The frames the device took, or an error once a lost device has been reopened */
+static aaudio_result_t write_device(struct aaudio_stream *stream, const void *buf, UINT32 frames)
+{
+    aaudio_result_t written = AAudioStream_write(stream->dev, buf, frames, 0);
+
+    if (written == AAUDIO_ERROR_DISCONNECTED)
+    {
+        WARN("device disconnected, reopening\n");
+        reopen_device(stream);
+    }
+    else if (written < 0)
+        WARN("write failed: %s\n", AAudio_convertResultToText(written));
+    return written;
+}
+
+static BOOL write_silence(struct aaudio_stream *stream, UINT32 frames)
+{
+    static const BYTE silence[8192];
+    UINT32 count, max_frames = sizeof(silence) / stream->fmt->nBlockAlign;
+    aaudio_result_t written;
+
+    TRACE("%u frames\n", frames);
+    for (; frames; frames -= written)
+    {
+        count = min(frames, max_frames);
+        if ((written = write_device(stream, silence, count)) < 0) return FALSE;
+        if (written < count) break;
+    }
+    return TRUE;
+}
+
+/* Android disables a track after an underrun; its read position then stands still. Called once a period. */
+static void check_device_stall(struct aaudio_stream *stream)
+{
+    INT64 read_frames;
+
+    if (!stream->dev) return;
+
+    read_frames = AAudioStream_getFramesRead(stream->dev);
+    if (read_frames != stream->dev_read_frames)
+        stream->dev_idle_frames = 0;
+    else
+        stream->dev_idle_frames += stream->period_frames;
+    stream->dev_read_frames = read_frames;
+
+    if (stream->dev_idle_frames > stream->dev_queue_frames)
+    {
+        stream->dev_primed = FALSE;
+        stream->dev_idle_frames = 0;
+    }
+}
+
 static void aaudio_write_data(struct aaudio_stream *stream)
 {
-    UINT32 in_dev_frames, write_limit, write_offs_frames, new_frames, to_write_frames;
+    UINT32 queued, in_dev_frames, write_limit, write_offs_frames, new_frames, to_write_frames;
+    INT64 dev_frames;
     aaudio_result_t written;
     SIZE_T advanced;
-    INT64 queued;
     BYTE *buf;
 
     if (!stream->dev) return;
 
-    queued = AAudioStream_getFramesWritten(stream->dev) - AAudioStream_getFramesRead(stream->dev);
-    in_dev_frames = queued < 0 ? 0 : min(queued, stream->in_dev_frames);
+    dev_frames = AAudioStream_getFramesWritten(stream->dev) - AAudioStream_getFramesRead(stream->dev);
+    queued = max(dev_frames, 0);
+    /* silence queued ahead of the game's frames plays first */
+    in_dev_frames = min(queued, stream->in_dev_frames);
 
     /* frames the device has played since the last pass leave the local buffer */
     advanced = stream->in_dev_frames - in_dev_frames;
@@ -462,15 +520,20 @@ static void aaudio_write_data(struct aaudio_stream *stream)
     stream->held_frames -= advanced;
     stream->in_dev_frames = in_dev_frames;
 
-    if (in_dev_frames >= stream->dev_queue_frames)
+    if (queued >= stream->dev_queue_frames)
         return;
-    write_limit = stream->dev_queue_frames - in_dev_frames;
-    if (stream->held_frames == stream->in_dev_frames)
-        return;
-
-    write_offs_frames = (stream->lcl_offs_frames + stream->in_dev_frames) % stream->bufsize_frames;
+    write_limit = stream->dev_queue_frames - queued;
     new_frames = min(stream->held_frames - stream->in_dev_frames, write_limit);
 
+    /* a track starts, or starts again after a stall, only once its buffer is full */
+    if (!stream->dev_primed)
+    {
+        if (!new_frames) return;
+        if (!write_silence(stream, write_limit - new_frames)) return;
+        stream->dev_primed = TRUE;
+    }
+
+    write_offs_frames = (stream->lcl_offs_frames + stream->in_dev_frames) % stream->bufsize_frames;
     while (new_frames)
     {
         to_write_frames = min(new_frames, stream->bufsize_frames - write_offs_frames);
@@ -478,18 +541,7 @@ static void aaudio_write_data(struct aaudio_stream *stream)
         if (stream->mute)
             silence_buffer(stream, buf, to_write_frames);
 
-        written = AAudioStream_write(stream->dev, buf, to_write_frames, 0);
-        if (written == AAUDIO_ERROR_DISCONNECTED)
-        {
-            WARN("device disconnected, reopening\n");
-            reopen_device(stream);
-            return;
-        }
-        if (written < 0)
-        {
-            WARN("write failed: %s\n", AAudio_convertResultToText(written));
-            return;
-        }
+        if ((written = write_device(stream, buf, to_write_frames)) < 0) return;
         stream->in_dev_frames += written;
         if (written < to_write_frames) return;
         new_frames -= written;
@@ -511,6 +563,7 @@ static void aaudio_timer_loop(void *args)
 
     while(!stream->please_quit){
         if(stream->playing){
+            check_device_stall(stream);
             if(stream->held_frames)
                 aaudio_write_data(stream);
         }
@@ -602,6 +655,7 @@ static NTSTATUS aaudio_reset(void *args)
     stream->held_frames = 0;
     stream->lcl_offs_frames = 0;
     stream->in_dev_frames = 0;
+    stream->dev_primed = FALSE;
 
     return aaudio_unlock_result(stream, &params->result, S_OK);
 }
@@ -708,6 +762,10 @@ static NTSTATUS aaudio_release_render_buffer(void *args)
     stream->held_frames += written_frames;
     stream->written_frames += written_frames;
     stream->getbuf_last = 0;
+
+    /* a client that keeps little queued cannot wait for the timer's next pass */
+    if(stream->playing)
+        aaudio_write_data(stream);
 
     return aaudio_unlock_result(stream, &params->result, S_OK);
 }
