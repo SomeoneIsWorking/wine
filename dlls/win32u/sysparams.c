@@ -167,6 +167,7 @@ static UINT64 monitor_update_serial;
 static pthread_mutex_t display_lock = PTHREAD_MUTEX_INITIALIZER;
 
 BOOL emulate_modeset = FALSE;
+static struct pci_id reported_gpu; /* the GPU this app is told about; no vendor for the real one */
 BOOL decorated_mode = TRUE;
 BOOL use_egl = TRUE;
 UINT64 thunk_lock_callback = 0;
@@ -4002,6 +4003,8 @@ NTSTATUS WINAPI NtUserEnumDisplayDevices( UNICODE_STRING *device, DWORD index,
         if (info->cb >= offsetof(DISPLAY_DEVICEW, DeviceString) + sizeof(info->DeviceString))
         {
             if (monitor) asciiz_to_unicode( info->DeviceString, "Generic Non-PnP Monitor" );
+            else if (reported_gpu.vendor)
+                asciiz_to_unicode( info->DeviceString, gpu_device_name( reported_gpu.vendor, reported_gpu.device, NULL ) );
             else lstrcpynW( info->DeviceString, source->gpu->name, ARRAY_SIZE(info->DeviceString) );
         }
         if (info->cb >= offsetof(DISPLAY_DEVICEW, StateFlags) + sizeof(info->StateFlags))
@@ -4027,6 +4030,11 @@ NTSTATUS WINAPI NtUserEnumDisplayDevices( UNICODE_STRING *device, DWORD index,
                     snprintf( buffer, sizeof(buffer), "MONITOR\\%s", monitor->path + 8 );
                     if (!(tmp = strrchr( buffer, '\\' ))) tmp = buffer + strlen( buffer );
                     snprintf( tmp, sizeof(buffer) - (tmp - buffer), "\\%s\\%04X", guid_devclass_monitorA, monitor->output_id );
+                }
+                else if (reported_gpu.vendor)
+                {
+                    snprintf( buffer, sizeof(buffer), "PCI\\VEN_%04X&DEV_%04X&SUBSYS_00000000&REV_00",
+                              reported_gpu.vendor, reported_gpu.device );
                 }
                 else
                 {
@@ -5998,6 +6006,18 @@ static char *get_app_compat_flags( const WCHAR *appname )
     return compat_flags;
 }
 
+/* "vendor:device" in hexadecimal, such as 1002:73df */
+static void parse_reported_gpu( const WCHAR *value )
+{
+    struct pci_id id = {0};
+    WCHAR *end;
+
+    id.vendor = wcstoul( value, &end, 16 );
+    if (*end == ':') id.device = wcstoul( end + 1, &end, 16 );
+    if (id.vendor && id.device && !*end) reported_gpu = id;
+    else WARN( "Ignoring invalid ReportedGpu %s\n", debugstr_w(value) );
+}
+
 void sysparams_init(void)
 {
     WCHAR buffer[MAX_PATH+16], *p, *appname;
@@ -6109,6 +6129,8 @@ void sysparams_init(void)
         use_egl = IS_OPTION_TRUE( buffer[0] );
     if (!get_config_key( hkey, appkey, "EmulateModeset", buffer, sizeof(buffer) ))
         emulate_modeset = IS_OPTION_TRUE( buffer[0] );
+    if (!get_config_key( hkey, appkey, "ReportedGpu", buffer, sizeof(buffer) ))
+        parse_reported_gpu( buffer );
 
 #undef IS_OPTION_TRUE
 
