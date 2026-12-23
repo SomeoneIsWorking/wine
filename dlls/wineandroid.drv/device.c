@@ -52,11 +52,11 @@
 #define ANDROID_LOG_TRACE ANDROID_LOG_VERBOSE
 #define ANDROID_LOG_FIXME 16
 
-static int log_flags;
+static int log_flags = (1 << __WINE_DBCL_ERR) | (1 << __WINE_DBCL_FIXME);
 
 #define LOG(level, fmt, ...) \
     do { \
-        if (!(log_flags & (1 << __WINE_DBCL_INIT)) || (log_flags & (1 << __WINE_DBCL_ ## level))) \
+        if (log_flags & (1 << __WINE_DBCL_ ## level)) \
         { \
             int prio = (ANDROID_LOG_ ## level == ANDROID_LOG_FIXME) ? \
                        ANDROID_LOG_WARN : ANDROID_LOG_ ## level; \
