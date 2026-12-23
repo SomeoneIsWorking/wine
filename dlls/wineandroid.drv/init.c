@@ -350,6 +350,7 @@ DECL_FUNCPTR( __android_log_print );
 DECL_FUNCPTR( ANativeWindow_fromSurface );
 DECL_FUNCPTR( ANativeWindow_acquire );
 DECL_FUNCPTR( ANativeWindow_release );
+DECL_FUNCPTR( AHardwareBuffer_allocate );
 DECL_FUNCPTR( AHardwareBuffer_describe );
 DECL_FUNCPTR( AHardwareBuffer_acquire );
 DECL_FUNCPTR( AHardwareBuffer_release );
@@ -363,6 +364,16 @@ DECL_FUNCPTR( ALooper_forThread );
 DECL_FUNCPTR( ALooper_addFd );
 DECL_FUNCPTR( ALooper_removeFd );
 DECL_FUNCPTR( ALooper_release );
+DECL_FUNCPTR( ASurfaceControl_createFromWindow );
+DECL_FUNCPTR( ASurfaceControl_release );
+DECL_FUNCPTR( ASurfaceTransaction_create );
+DECL_FUNCPTR( ASurfaceTransaction_delete );
+DECL_FUNCPTR( ASurfaceTransaction_apply );
+DECL_FUNCPTR( ASurfaceTransaction_setBuffer );
+DECL_FUNCPTR( ASurfaceTransaction_setBufferTransparency );
+DECL_FUNCPTR( ASurfaceTransaction_setGeometry );
+DECL_FUNCPTR( ASurfaceTransaction_setOnComplete );
+DECL_FUNCPTR( ASurfaceTransactionStats_getPreviousReleaseFenceFd );
 
 static void load_android_libs(void)
 {
@@ -384,6 +395,7 @@ static void load_android_libs(void)
     LOAD_FUNCPTR( libandroid, ANativeWindow_fromSurface );
     LOAD_FUNCPTR( libandroid, ANativeWindow_acquire );
     LOAD_FUNCPTR( libandroid, ANativeWindow_release );
+    LOAD_FUNCPTR( libandroid, AHardwareBuffer_allocate );
     LOAD_FUNCPTR( libandroid, AHardwareBuffer_describe );
     LOAD_FUNCPTR( libandroid, AHardwareBuffer_acquire );
     LOAD_FUNCPTR( libandroid, AHardwareBuffer_release );
@@ -397,6 +409,16 @@ static void load_android_libs(void)
     LOAD_FUNCPTR( libandroid, ALooper_addFd );
     LOAD_FUNCPTR( libandroid, ALooper_removeFd );
     LOAD_FUNCPTR( libandroid, ALooper_release );
+    LOAD_FUNCPTR( libandroid, ASurfaceControl_createFromWindow );
+    LOAD_FUNCPTR( libandroid, ASurfaceControl_release );
+    LOAD_FUNCPTR( libandroid, ASurfaceTransaction_create );
+    LOAD_FUNCPTR( libandroid, ASurfaceTransaction_delete );
+    LOAD_FUNCPTR( libandroid, ASurfaceTransaction_apply );
+    LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setBuffer );
+    LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setBufferTransparency );
+    LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setGeometry );
+    LOAD_FUNCPTR( libandroid, ASurfaceTransaction_setOnComplete );
+    LOAD_FUNCPTR( libandroid, ASurfaceTransactionStats_getPreviousReleaseFenceFd );
 }
 
 #undef DECL_FUNCPTR

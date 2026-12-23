@@ -77,8 +77,15 @@ enum native_window_query
     NATIVE_WINDOW_DEFAULT_WIDTH             = 6,
     NATIVE_WINDOW_DEFAULT_HEIGHT            = 7,
     NATIVE_WINDOW_TRANSFORM_HINT            = 8,
-    NATIVE_WINDOW_CONSUMER_RUNNING_BEHIND   = 9
+    NATIVE_WINDOW_CONSUMER_RUNNING_BEHIND   = 9,
+    NATIVE_WINDOW_CONSUMER_USAGE_BITS       = 10,
+    NATIVE_WINDOW_LAYER_COUNT               = 16,
+    NATIVE_WINDOW_IS_VALID                  = 17,
+    NATIVE_WINDOW_MAX_BUFFER_COUNT          = 21
 };
+
+/* NATIVE_WINDOW_CONCRETE_TYPE */
+#define NATIVE_WINDOW_SURFACE 1
 
 enum native_window_perform
 {

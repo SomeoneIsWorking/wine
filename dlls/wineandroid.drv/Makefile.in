@@ -5,11 +5,13 @@ UNIX_LIBS = -lwin32u $(PTHREAD_LIBS)
 
 SOURCES = \
 	build.gradle.in \
+	client_window.c \
 	device.c \
 	dllmain.c \
 	init.c \
 	keyboard.c \
 	opengl.c \
+	presenter.c \
 	vulkan.c \
 	window.c \
 	wine.svg

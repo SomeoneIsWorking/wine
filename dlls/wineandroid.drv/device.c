@@ -92,6 +92,7 @@ enum android_ioctl
 {
     IOCTL_CREATE_DESKTOP_VIEW,
     IOCTL_CREATE_WINDOW,
+    IOCTL_CREATE_CLIENT_VIEW,
     IOCTL_DESTROY_WINDOW,
     IOCTL_WINDOW_POS_CHANGED,
     IOCTL_SET_WINDOW_PARENT,
@@ -112,7 +113,6 @@ struct native_win_data
     struct ANativeWindow       *parent;
     struct buffer_cache         buffers;
     HWND                        hwnd;
-    BOOL                        opengl;
     int                         generation;
     int                         api;
     int                         buffer_format;
@@ -131,9 +131,6 @@ struct native_win_wrapper
     } buffers[BUFFER_CACHE_SIZE];
     struct AHardwareBuffer       *locked_buffer;
     HWND                          hwnd;
-    BOOL                          opengl;
-    BOOL                          bgra;          /* the swap chain's images are BGRA */
-    BOOL                          sizing_queue;  /* a swap chain is being made and has not set its buffer count */
     LONG                          ref;
 };
 
@@ -148,7 +145,6 @@ static const struct sockaddr_un ipc_addr = {
 struct ioctl_header
 {
     int  hwnd;
-    BOOL opengl;
 };
 
 struct ioctl_android_create_desktop_view
@@ -162,6 +158,11 @@ struct ioctl_android_create_window
     struct ioctl_header hdr;
     int                 parent;
     BOOL                is_desktop;
+};
+
+struct ioctl_android_create_client_view
+{
+    struct ioctl_header hdr;
 };
 
 struct ioctl_android_destroy_window
@@ -246,24 +247,18 @@ struct ioctl_android_set_cursor
 
 static struct native_win_data *data_map[65536];
 
-static unsigned int data_map_idx( HWND hwnd, BOOL opengl )
+static struct native_win_data *get_native_win_data( HWND hwnd )
 {
-    /* window handles are always even, so use low-order bit for opengl flag */
-    return LOWORD(hwnd) + !!opengl;
-}
+    struct native_win_data *data = data_map[LOWORD(hwnd)];
 
-static struct native_win_data *get_native_win_data( HWND hwnd, BOOL opengl )
-{
-    struct native_win_data *data = data_map[data_map_idx( hwnd, opengl )];
-
-    if (data && data->hwnd == hwnd && !data->opengl == !opengl) return data;
-    LOG( WARN, "unknown win %p opengl %u\n", hwnd, opengl );
+    if (data && data->hwnd == hwnd) return data;
+    LOG( WARN, "unknown win %p\n", hwnd );
     return NULL;
 }
 
 static struct native_win_data *get_ioctl_native_win_data( const struct ioctl_header *hdr )
 {
-    return get_native_win_data( LongToHandle(hdr->hwnd), hdr->opengl );
+    return get_native_win_data( LongToHandle(hdr->hwnd) );
 }
 
 static int get_ioctl_win_parent( HWND parent )
@@ -282,7 +277,7 @@ static void wait_fence_and_close( int fence )
     close( fence );
 }
 
-static inline struct ANativeWindowBuffer *anwb_from_ahb(AHardwareBuffer *ahb)
+struct ANativeWindowBuffer *anwb_from_ahb( AHardwareBuffer *ahb )
 {
     static ptrdiff_t off = (ptrdiff_t)-1;
 
@@ -371,17 +366,14 @@ static void release_native_window( struct native_win_data *data )
 
 static void free_native_win_data( struct native_win_data *data )
 {
-    unsigned int idx = data_map_idx( data->hwnd, data->opengl );
-
+    data_map[LOWORD(data->hwnd)] = NULL;
     release_native_window( data );
     free( data );
-    data_map[idx] = NULL;
 }
 
-static struct native_win_data *create_native_win_data( HWND hwnd, BOOL opengl )
+static struct native_win_data *create_native_win_data( HWND hwnd )
 {
-    unsigned int idx = data_map_idx( hwnd, opengl );
-    struct native_win_data *data = data_map[idx];
+    struct native_win_data *data = data_map[LOWORD(hwnd)];
 
     if (data)
     {
@@ -390,10 +382,9 @@ static struct native_win_data *create_native_win_data( HWND hwnd, BOOL opengl )
     }
     if (!(data = calloc( 1, sizeof(*data) ))) return NULL;
     data->hwnd = hwnd;
-    data->opengl = opengl;
-    if (!opengl) data->api = NATIVE_WINDOW_API_CPU;
+    data->api = NATIVE_WINDOW_API_CPU;
     data->buffer_format = PF_BGRA_8888;
-    data_map[idx] = data;
+    data_map[LOWORD(hwnd)] = data;
     buffer_cache_init( &data->buffers );
     return data;
 }
@@ -408,12 +399,12 @@ static void set_native_window_parent( struct native_win_data *data, struct ANati
 }
 
 /* register a native window received from the UI thread for use in ioctls */
-void register_native_window( HWND hwnd, struct ANativeWindow *win, BOOL opengl )
+void register_native_window( HWND hwnd, struct ANativeWindow *win )
 {
     struct native_win_data *data = NULL;
 
     pthread_mutex_lock(&dispatch_ioctl_lock);
-    data = get_native_win_data( hwnd, opengl );
+    data = get_native_win_data( hwnd );
 
     if (!win) goto end;  /* do nothing and hold on to the window until we get a new surface */
 
@@ -479,26 +470,34 @@ static int createDesktopView_ioctl( JNIEnv* env, void *data, DWORD in_size, DWOR
 static int createWindow_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size, ULONG_PTR *ret_size, int *reply_fd )
 {
     static jmethodID method;
-    jobject object, surface;
+    jobject object;
     struct ioctl_android_create_window *res = data;
-    struct native_win_data *win_data;
 
     if (in_size < sizeof(*res)) return -EINVAL;
 
-    if (!(win_data = create_native_win_data( LongToHandle(res->hdr.hwnd), res->hdr.opengl )))
-        return -ENOMEM;
+    if (!create_native_win_data( LongToHandle(res->hdr.hwnd) )) return -ENOMEM;
 
-    LOG( TRACE, "hwnd %08x opengl %u parent %08x\n", res->hdr.hwnd, res->hdr.opengl, res->parent );
+    LOG( TRACE, "hwnd %08x parent %08x\n", res->hdr.hwnd, res->parent );
 
-    if (!(object = load_java_method( env, &method, "createWindow", "(IZZI)Landroid/view/Surface;" ))) return -ENOSYS;
+    if (!(object = load_java_method( env, &method, "createWindow", "(IZI)V" ))) return -ENOSYS;
 
-    surface = (*env)->CallObjectMethod( env, object, method, res->hdr.hwnd, res->is_desktop, res->hdr.opengl, res->parent );
-    if (surface)
-    {
-        /* a swap chain is made on the client window at once and must keep its buffer queue */
-        set_native_window_parent( win_data, pANativeWindow_fromSurface( env, surface ));
-        (*env)->DeleteLocalRef( env, surface );
-    }
+    (*env)->CallVoidMethod( env, object, method, res->hdr.hwnd, res->is_desktop, res->parent );
+    return 0;
+}
+
+static int createClientView_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size, ULONG_PTR *ret_size, int *reply_fd )
+{
+    static jmethodID method;
+    jobject object;
+    struct ioctl_android_create_client_view *res = data;
+
+    if (in_size < sizeof(*res)) return -EINVAL;
+
+    LOG( TRACE, "hwnd %08x\n", res->hdr.hwnd );
+
+    if (!(object = load_java_method( env, &method, "createClientView", "(I)V" ))) return -ENOSYS;
+
+    (*env)->CallVoidMethod( env, object, method, res->hdr.hwnd );
     return 0;
 }
 
@@ -513,7 +512,7 @@ static int destroyWindow_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD ou
 
     win_data = get_ioctl_native_win_data( &res->hdr );
 
-    LOG( TRACE, "hwnd %08x opengl %u\n", res->hdr.hwnd, res->hdr.opengl );
+    LOG( TRACE, "hwnd %08x\n", res->hdr.hwnd );
 
     if (!(object = load_java_method( env, &method, "destroyWindow", "(I)V" ))) return -ENOSYS;
 
@@ -880,6 +879,7 @@ static const ioctl_func ioctl_funcs[] =
 {
     createDesktopView_ioctl,    /* IOCTL_CREATE_DESKTOP_VIEW */
     createWindow_ioctl,         /* IOCTL_CREATE_WINDOW */
+    createClientView_ioctl,     /* IOCTL_CREATE_CLIENT_VIEW */
     destroyWindow_ioctl,        /* IOCTL_DESTROY_WINDOW */
     windowPosChanged_ioctl,     /* IOCTL_WINDOW_POS_CHANGED */
     setWindowParent_ioctl,      /* IOCTL_SET_WINDOW_PARENT */
@@ -1037,6 +1037,7 @@ void wine_init_jni( JNIEnv *env, jobject obj )
         close(sockfd);
         abort();
     }
+    presenter_init();
 }
 
 
@@ -1130,7 +1131,6 @@ static int dequeueBuffer( struct ANativeWindow *window, struct ANativeWindowBuff
     int ret, buffer_fd = -1;
 
     res.hdr.hwnd = HandleToLong( win->hwnd );
-    res.hdr.opengl = win->opengl;
     res.buffer_id = -1;
     res.generation = 0;
 
@@ -1179,7 +1179,6 @@ static int cancelBuffer( struct ANativeWindow *window, struct ANativeWindowBuffe
     }
 
     cancel.hdr.hwnd = HandleToLong( win->hwnd );
-    cancel.hdr.opengl = win->opengl;
     wait_fence_and_close( fence );
     return android_ioctl( IOCTL_CANCEL_BUFFER, &cancel, sizeof(cancel), NULL, NULL, NULL );
 }
@@ -1198,7 +1197,6 @@ static int queueBuffer( struct ANativeWindow *window, struct ANativeWindowBuffer
     }
 
     queue.hdr.hwnd = HandleToLong( win->hwnd );
-    queue.hdr.opengl = win->opengl;
     wait_fence_and_close( fence );
     return android_ioctl( IOCTL_QUEUE_BUFFER, &queue, sizeof(queue), NULL, NULL, NULL );
 }
@@ -1233,7 +1231,6 @@ static int setSwapInterval( struct ANativeWindow *window, int interval )
 
     TRACE( "hwnd %p interval %d\n", win->hwnd, interval );
     swap.hdr.hwnd = HandleToLong( win->hwnd );
-    swap.hdr.opengl = win->opengl;
     swap.interval = interval;
     return android_ioctl( IOCTL_SET_SWAP_INT, &swap, sizeof(swap), NULL, NULL, NULL );
 }
@@ -1246,14 +1243,10 @@ static int query( const ANativeWindow *window, int what, int *value )
     int ret;
 
     query.hdr.hwnd = HandleToLong( win->hwnd );
-    query.hdr.opengl = win->opengl;
     query.what = what;
     ret = android_ioctl( IOCTL_QUERY, &query, sizeof(query), &query, &size, NULL );
     TRACE( "hwnd %p what %d got %d -> %p\n", win->hwnd, what, query.value, value );
     if (!ret) *value = query.value;
-    /* The Vulkan loader adds this minimum, less one, to the images a swap chain asked for. Windows drivers
-     * make as many as were asked for, and games size their arrays by that. */
-    if (!ret && what == NATIVE_WINDOW_MIN_UNDEQUEUED_BUFFERS && win->sizing_queue) *value = 1;
     return ret;
 }
 
@@ -1278,7 +1271,6 @@ static int perform( ANativeWindow *window, int operation, ... )
     va_list args;
 
     perf.hdr.hwnd  = HandleToLong( win->hwnd );
-    perf.hdr.opengl = win->opengl;
     perf.operation = operation;
     memset( perf.args, 0, sizeof(perf.args) );
 
@@ -1298,8 +1290,6 @@ static int perform( ANativeWindow *window, int operation, ... )
     case NATIVE_WINDOW_ENABLE_FRAME_TIMESTAMPS:
     case NATIVE_WINDOW_SET_AUTO_PREROTATION:
         perf.args[0] = va_arg( args, int );
-        if (operation == NATIVE_WINDOW_SET_SCALING_MODE) win->sizing_queue = TRUE;
-        if (operation == NATIVE_WINDOW_SET_BUFFERS_FORMAT && win->bgra && perf.args[0] == PF_RGBA_8888) perf.args[0] = PF_BGRA_8888;
         TRACE( "hwnd %p %s arg %d\n", win->hwnd, names[operation], perf.args[0] );
         break;
     case NATIVE_WINDOW_SET_PRESENT_MODE:
@@ -1351,7 +1341,6 @@ static int perform( ANativeWindow *window, int operation, ... )
     }
     case NATIVE_WINDOW_SET_BUFFER_COUNT:
         perf.args[0] = va_arg( args, size_t );
-        win->sizing_queue = FALSE;
         TRACE( "hwnd %p %s count %d\n", win->hwnd, names[operation], perf.args[0] );
         break;
     case NATIVE_WINDOW_SET_BUFFERS_DIMENSIONS:
@@ -1458,7 +1447,7 @@ static int perform( ANativeWindow *window, int operation, ... )
     return android_ioctl( IOCTL_PERFORM, &perf, sizeof(perf), NULL, NULL, NULL );
 }
 
-struct ANativeWindow *create_ioctl_window( HWND hwnd, BOOL opengl )
+struct ANativeWindow *create_ioctl_window( HWND hwnd )
 {
     struct ioctl_android_create_window req;
     struct native_win_wrapper *win = calloc( 1, sizeof(*win) );
@@ -1481,23 +1470,14 @@ struct ANativeWindow *create_ioctl_window( HWND hwnd, BOOL opengl )
     win->win.cancelBuffer             = cancelBuffer;
     win->ref  = 1;
     win->hwnd = hwnd;
-    win->opengl = opengl;
-    TRACE( "-> %p %p opengl=%u\n", win, win->hwnd, opengl );
+    TRACE( "-> %p %p\n", win, win->hwnd );
 
     req.hdr.hwnd = HandleToLong( win->hwnd );
-    req.hdr.opengl = win->opengl;
     req.parent = get_ioctl_win_parent( NtUserGetAncestor( hwnd, GA_PARENT ));
     req.is_desktop = hwnd == desktop_window;
     android_ioctl( IOCTL_CREATE_WINDOW, &req, sizeof(req), NULL, NULL, NULL );
 
     return &win->win;
-}
-
-/* Android's Vulkan loader allocates RGBA buffers for BGRA images too, which shows red and blue swapped */
-void set_ioctl_window_bgra( struct ANativeWindow *window, BOOL bgra )
-{
-    struct native_win_wrapper *win = (struct native_win_wrapper *)window;
-    win->bgra = bgra;
 }
 
 struct ANativeWindow *grab_ioctl_window( struct ANativeWindow *window )
@@ -1518,16 +1498,23 @@ void release_ioctl_window( struct ANativeWindow *window )
     for (i = 0; i < ARRAY_SIZE( win->buffers ); i++)
         if (win->buffers[i].self) pAHardwareBuffer_release(win->buffers[i].self);
 
-    destroy_ioctl_window( win->hwnd, win->opengl );
+    destroy_ioctl_window( win->hwnd );
     free( win );
 }
 
-void destroy_ioctl_window( HWND hwnd, BOOL opengl )
+void ioctl_create_client_view( HWND hwnd )
+{
+    struct ioctl_android_create_client_view req;
+
+    req.hdr.hwnd = HandleToLong( hwnd );
+    android_ioctl( IOCTL_CREATE_CLIENT_VIEW, &req, sizeof(req), NULL, NULL, NULL );
+}
+
+void destroy_ioctl_window( HWND hwnd )
 {
     struct ioctl_android_destroy_window req;
 
     req.hdr.hwnd = HandleToLong( hwnd );
-    req.hdr.opengl = opengl;
     android_ioctl( IOCTL_DESTROY_WINDOW, &req, sizeof(req), NULL, NULL, NULL );
 }
 
@@ -1537,7 +1524,6 @@ int ioctl_window_pos_changed( HWND hwnd, const struct window_rects *rects,
     struct ioctl_android_window_pos_changed req;
 
     req.hdr.hwnd     = HandleToLong( hwnd );
-    req.hdr.opengl   = FALSE;
     req.window_rect  = rects->window;
     req.client_rect  = rects->client;
     req.visible_rect = rects->visible;
@@ -1553,7 +1539,6 @@ int ioctl_set_window_parent( HWND hwnd, HWND parent )
     struct ioctl_android_set_window_parent req;
 
     req.hdr.hwnd = HandleToLong( hwnd );
-    req.hdr.opengl = FALSE;
     req.parent = get_ioctl_win_parent( parent );
     return android_ioctl( IOCTL_SET_WINDOW_PARENT, &req, sizeof(req), NULL, NULL, NULL );
 }
@@ -1563,7 +1548,6 @@ int ioctl_set_capture( HWND hwnd )
     struct ioctl_android_set_capture req;
 
     req.hdr.hwnd  = HandleToLong( hwnd );
-    req.hdr.opengl = FALSE;
     return android_ioctl( IOCTL_SET_CAPTURE, &req, sizeof(req), NULL, NULL, NULL );
 }
 
@@ -1576,7 +1560,6 @@ int ioctl_set_cursor( int id, int width, int height,
 
     if (!(req = malloc( size ))) return -ENOMEM;
     req->hdr.hwnd   = 0;  /* unused */
-    req->hdr.opengl = FALSE;
     req->id       = id;
     req->width    = width;
     req->height   = height;

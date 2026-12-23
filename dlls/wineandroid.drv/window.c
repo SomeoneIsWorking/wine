@@ -54,7 +54,7 @@ struct android_win_data
     HWND           parent;         /* parent hwnd for child windows */
     struct window_rects rects;     /* window rects in monitor DPI, relative to parent client area */
     ANativeWindow *window;         /* native window wrapper that forwards calls to the desktop process */
-    ANativeWindow *client;         /* native client surface wrapper that forwards calls to the desktop process */
+    ANativeWindow *client;         /* native window that Vulkan and OpenGL draw to */
     BOOL           has_surface;    /* whether the client surface has been created on the Java side */
 };
 
@@ -99,7 +99,7 @@ static struct android_win_data *alloc_win_data( HWND hwnd )
     if ((data = calloc( 1, sizeof(*data) )))
     {
         data->hwnd = hwnd;
-        data->window = create_ioctl_window( hwnd, FALSE );
+        data->window = create_ioctl_window( hwnd );
         pthread_mutex_lock( &win_data_mutex );
         win_data_context[context_idx(hwnd)] = data;
     }
@@ -114,7 +114,7 @@ static void free_win_data( struct android_win_data *data )
 {
     win_data_context[context_idx( data->hwnd )] = NULL;
     pthread_mutex_unlock( &win_data_mutex );
-    if (data->client) release_ioctl_window( data->client );
+    if (data->client) release_client_window( data->client );
     if (data->window) release_ioctl_window( data->window );
     free( data );
 }
@@ -234,12 +234,12 @@ void config_changed( JNIEnv *env, jobject obj, jint dpi )
  *
  * JNI callback, runs in the context of the Java thread.
  */
-void surface_changed( JNIEnv *env, jobject obj, jint win, jobject surface, jboolean client )
+void surface_changed( JNIEnv *env, jobject obj, jint win_handle, jobject surface, jboolean client )
 {
     union event_data data;
 
     memset( &data, 0, sizeof(data) );
-    data.surface.hwnd = LongToHandle( win );
+    data.surface.hwnd = LongToHandle( win_handle );
     data.surface.client = client;
     if (surface)
     {
@@ -253,7 +253,13 @@ void surface_changed( JNIEnv *env, jobject obj, jint win, jobject surface, jbool
         p__android_log_print( ANDROID_LOG_INFO, "wine", "surface_changed: %p %p %s %ux%u",
                               data.surface.hwnd, win, client ? "client" : "whole", width, height );
 
-        register_native_window( data.surface.hwnd, win, data.surface.client );
+        if (client) presenter_set_view( win_handle, win, width, height );
+        else register_native_window( data.surface.hwnd, win );
+    }
+    else if (client)
+    {
+        presenter_set_view( win_handle, NULL, 0, 0 );
+        return;
     }
     data.type = SURFACE_CHANGED;
     send_event( &data );
@@ -929,7 +935,7 @@ LRESULT ANDROID_DesktopWindowProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
     switch (msg)
     {
     case WM_PARENTNOTIFY:
-        if (LOWORD(wp) == WM_DESTROY) destroy_ioctl_window( (HWND)lp, FALSE );
+        if (LOWORD(wp) == WM_DESTROY) destroy_ioctl_window( (HWND)lp );
         break;
     }
     return NtUserMessageCall( hwnd, msg, wp, lp, 0, NtUserDefWindowProc, FALSE );
@@ -1200,8 +1206,8 @@ ANativeWindow *get_client_window( HWND hwnd )
     ANativeWindow *client;
 
     if (!(data = get_win_data( hwnd ))) return NULL;
-    if (!data->client) data->client = create_ioctl_window( hwnd, TRUE );
-    client = grab_ioctl_window( data->client );
+    if (!data->client) data->client = create_client_window( hwnd );
+    client = grab_client_window( data->client );
     release_win_data( data );
 
     return client;
@@ -1223,7 +1229,7 @@ static void android_client_surface_destroy( struct client_surface *client )
     struct android_client_surface *surface = impl_from_client_surface( client );
 
     TRACE( "%s\n", debugstr_client_surface( client ) );
-    if (surface->window) release_ioctl_window( surface->window );
+    if (surface->window) release_client_window( surface->window );
 }
 
 static void android_client_surface_detach( struct client_surface *client )
@@ -1240,9 +1246,9 @@ static void android_client_surface_present( struct client_surface *client, HDC h
 
 static void android_client_surface_set_image_format( struct client_surface *client, VkFormat format )
 {
-    BOOL bgra = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
+    ANativeWindow *window = client_surface_window( client );
 
-    set_ioctl_window_bgra( client_surface_window( client ), bgra );
+    if (window) set_client_window_bgra( window, format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB );
 }
 
 static const struct client_surface_funcs android_client_surface_funcs =

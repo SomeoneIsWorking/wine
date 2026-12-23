@@ -70,7 +70,7 @@ static EGLConfig egl_config_for_format(int format)
 static void android_drawable_destroy( struct opengl_drawable *base )
 {
     struct gl_drawable *gl = impl_from_opengl_drawable( base );
-    release_ioctl_window( gl->window );
+    release_client_window( gl->window );
 }
 
 void update_gl_drawable( HWND hwnd )

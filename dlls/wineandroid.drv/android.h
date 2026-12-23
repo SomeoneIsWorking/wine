@@ -30,6 +30,7 @@
 #include <android/input.h>
 #include <android/looper.h>
 #include <android/native_window_jni.h>
+#include <android/surface_control.h>
 
 #include "windef.h"
 #include "winbase.h"
@@ -53,6 +54,7 @@ DECL_FUNCPTR( ANativeWindow_release );
 #ifdef __ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__
 extern struct AHardwareBuffer* ANativeWindowBuffer_getHardwareBuffer(struct ANativeWindowBuffer* anwb) __INTRODUCED_IN(26);
 
+DECL_FUNCPTR( AHardwareBuffer_allocate );
 DECL_FUNCPTR( AHardwareBuffer_describe );
 DECL_FUNCPTR( AHardwareBuffer_acquire );
 DECL_FUNCPTR( AHardwareBuffer_release );
@@ -66,6 +68,16 @@ DECL_FUNCPTR( ALooper_forThread );
 DECL_FUNCPTR( ALooper_addFd );
 DECL_FUNCPTR( ALooper_removeFd );
 DECL_FUNCPTR( ALooper_release );
+DECL_FUNCPTR( ASurfaceControl_createFromWindow );
+DECL_FUNCPTR( ASurfaceControl_release );
+DECL_FUNCPTR( ASurfaceTransaction_create );
+DECL_FUNCPTR( ASurfaceTransaction_delete );
+DECL_FUNCPTR( ASurfaceTransaction_apply );
+DECL_FUNCPTR( ASurfaceTransaction_setBuffer );
+DECL_FUNCPTR( ASurfaceTransaction_setBufferTransparency );
+DECL_FUNCPTR( ASurfaceTransaction_setGeometry );
+DECL_FUNCPTR( ASurfaceTransaction_setOnComplete );
+DECL_FUNCPTR( ASurfaceTransactionStats_getPreviousReleaseFenceFd );
 #endif
 
 #undef DECL_FUNCPTR
@@ -84,18 +96,36 @@ extern UINT ANDROID_VulkanInit( UINT version, void *vulkan_handle, const struct 
  */
 
 extern void createDesktopView( int *event_source );
-extern void register_native_window( HWND hwnd, struct ANativeWindow *win, BOOL client );
-extern struct ANativeWindow *create_ioctl_window( HWND hwnd, BOOL opengl );
+extern void register_native_window( HWND hwnd, struct ANativeWindow *win );
+extern struct ANativeWindow *create_ioctl_window( HWND hwnd );
 extern struct ANativeWindow *grab_ioctl_window( struct ANativeWindow *window );
-extern void set_ioctl_window_bgra( struct ANativeWindow *window, BOOL bgra );
 extern void release_ioctl_window( struct ANativeWindow *window );
-extern void destroy_ioctl_window( HWND hwnd, BOOL opengl );
+extern void destroy_ioctl_window( HWND hwnd );
+extern void ioctl_create_client_view( HWND hwnd );
 extern int ioctl_window_pos_changed( HWND hwnd, const struct window_rects *rects,
                                      UINT style, UINT flags, HWND after, HWND owner );
 extern int ioctl_set_window_parent( HWND hwnd, HWND parent );
 extern int ioctl_set_capture( HWND hwnd );
 extern int ioctl_set_cursor( int id, int width, int height,
                              int hotspotx, int hotspoty, const unsigned int *bits );
+
+
+extern struct ANativeWindowBuffer *anwb_from_ahb( AHardwareBuffer *ahb );
+
+
+/**************************************************************************
+ * Client windows
+ */
+
+/* in the window's process */
+extern struct ANativeWindow *create_client_window( HWND hwnd );
+extern struct ANativeWindow *grab_client_window( struct ANativeWindow *window );
+extern void release_client_window( struct ANativeWindow *window );
+extern void set_client_window_bgra( struct ANativeWindow *window, BOOL bgra );
+
+/* in the Java process */
+extern void presenter_init(void);
+extern void presenter_set_view( int hwnd, ANativeWindow *window, int width, int height );
 
 
 /**************************************************************************

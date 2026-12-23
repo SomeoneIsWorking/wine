@@ -26,6 +26,7 @@ import android.app.ProgressDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
+import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.os.Build;
@@ -40,6 +41,8 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.PointerIcon;
 import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
@@ -66,7 +69,7 @@ public class WineActivity extends Activity
     private native void wine_init();
     public native void wine_desktop_changed( int width, int height );
     public native void wine_config_changed( int dpi );
-    public native void wine_surface_changed( int hwnd, Surface surface, boolean opengl );
+    public native void wine_surface_changed( int hwnd, Surface surface, boolean client );
     public native boolean wine_motion_event( int hwnd, int action, int x, int y, int state, int vscroll );
     public native boolean wine_keyboard_event( int hwnd, int action, int keycode, int state );
 
@@ -192,9 +195,12 @@ public class WineActivity extends Activity
         CountDownLatch latch = new CountDownLatch(1);
         // The desktop fills the window; an empty size would give explorer's 800x600 default.
         android.graphics.Rect bounds = getWindowManager().getCurrentWindowMetrics().getBounds();
+        // The starting intent may ask for another size, which is then scaled to the window.
+        String size = getIntent().getStringExtra( "desktop_size" );
+        if (size == null) size = bounds.width() + "x" + bounds.height();
         String[] cmd = { loader,
                          "c:\\windows\\system32\\explorer.exe",
-                         "/desktop=shell," + bounds.width() + "x" + bounds.height() + ",android",
+                         "/desktop=shell," + size + ",android",
                          cmdline };
 
         runOnUiThread( new Runnable() { public void run() {
@@ -385,9 +391,7 @@ public class WineActivity extends Activity
         protected WineWindow parent;
         protected ArrayList<WineWindow> children;
         protected Surface window_surface;
-        protected Surface client_surface;
         protected SurfaceTexture window_surftex;
-        protected SurfaceTexture client_surftex;
         protected WineWindowGroup window_group;
         protected WineWindowGroup client_group;
 
@@ -412,10 +416,6 @@ public class WineActivity extends Activity
             win_map.remove( this );
             if (parent != null) parent.children.remove( this );
             destroy_window_groups();
-            if (client_surface == null) return;
-            client_surface.release();
-            client_surftex.release();
-            client_surface = null;
         }
 
         public WineWindowGroup create_window_groups()
@@ -457,16 +457,11 @@ public class WineActivity extends Activity
             return window_group;
         }
 
-        // The view shows the texture whose surface the driver already draws to
-        public void create_client_view( SurfaceTexture surftex, Surface surface )
+        public void create_client_view()
         {
-            client_surftex = surftex;
-            client_surface = surface;
             if (client_group == null) create_window_groups();
             Log.i( LOGTAG, String.format( "creating client view %08x %s", hwnd, client_rect ));
-            WineView view = client_group.create_view( true );
-            view.layout( 0, 0, client_rect.right - client_rect.left, client_rect.bottom - client_rect.top );
-            view.show_client_surface();
+            client_group.create_view( true ).layout( 0, 0, client_rect.right - client_rect.left, client_rect.bottom - client_rect.top );
         }
 
         protected void add_view_to_parent()
@@ -577,18 +572,10 @@ public class WineActivity extends Activity
             return hwnd;
         }
 
-        public void update_surface( boolean is_client )
+        public void update_window_surface()
         {
-            if (is_client)
-            {
-                Log.i( LOGTAG, String.format( "set client surface hwnd %08x %s", hwnd, client_surface ));
-                if (client_surface != null) wine_surface_changed( hwnd, client_surface, true );
-            }
-            else
-            {
-                Log.i( LOGTAG, String.format( "set window surface hwnd %08x %s", hwnd, window_surface ));
-                if (window_surface != null) wine_surface_changed( hwnd, window_surface, false );
-            }
+            Log.i( LOGTAG, String.format( "set window surface hwnd %08x %s", hwnd, window_surface ));
+            if (window_surface != null) wine_surface_changed( hwnd, window_surface, false );
         }
 
         public void set_window_surface( SurfaceTexture surftex )
@@ -599,7 +586,7 @@ public class WineActivity extends Activity
                 window_surftex = surftex;
                 window_surface = new Surface( surftex );
             }
-            update_surface( false );
+            update_window_surface();
         }
 
         public void get_event_pos( MotionEvent event, int[] pos )
@@ -615,7 +602,7 @@ public class WineActivity extends Activity
 
     protected class WineWindowGroup extends ViewGroup
     {
-        private WineView content_view;
+        private View content_view;
         private WineWindow win;
 
         WineWindowGroup( WineWindow win )
@@ -639,10 +626,10 @@ public class WineActivity extends Activity
             if (content_view != null) content_view.layout( 0, 0, right - left, bottom - top );
         }
 
-        public WineView create_view( boolean is_client )
+        public View create_view( boolean is_client )
         {
             if (content_view != null) return content_view;
-            content_view = new WineView( WineActivity.this, win, is_client );
+            content_view = is_client ? new ClientView( WineActivity.this, win ) : new WineView( WineActivity.this, win );
             addView( content_view );
             return content_view;
         }
@@ -654,7 +641,7 @@ public class WineActivity extends Activity
             content_view = null;
         }
 
-        public WineView get_content_view()
+        public View get_content_view()
         {
             return content_view;
         }
@@ -665,24 +652,57 @@ public class WineActivity extends Activity
         }
     }
 
+    // Shows what a window draws through Vulkan or OpenGL: the driver puts its buffers on this view's surface,
+    // which the system's compositor shows through a hole in the activity's window
+
+    protected class ClientView extends SurfaceView implements SurfaceHolder.Callback
+    {
+        private WineWindow window;
+
+        public ClientView( Context c, WineWindow win )
+        {
+            super( c );
+            window = win;
+            getHolder().addCallback( this );
+            setFocusable( false );
+            setFocusableInTouchMode( false );
+        }
+
+        @Override
+        public void surfaceCreated( SurfaceHolder holder )
+        {
+        }
+
+        @Override
+        public void surfaceChanged( SurfaceHolder holder, int format, int width, int height )
+        {
+            Log.i( LOGTAG, String.format( "client surface hwnd %08x %dx%d", window.hwnd, width, height ));
+            wine_surface_changed( window.hwnd, holder.getSurface(), true );
+        }
+
+        @Override
+        public void surfaceDestroyed( SurfaceHolder holder )
+        {
+            Log.i( LOGTAG, String.format( "client surface hwnd %08x gone", window.hwnd ));
+            wine_surface_changed( window.hwnd, null, true );
+        }
+    }
+
     // View used for all Wine windows, backed by a TextureView
 
     protected class WineView extends TextureView implements TextureView.SurfaceTextureListener
     {
         private WineWindow window;
-        private boolean is_client;
 
-        public WineView( Context c, WineWindow win, boolean client )
+        public WineView( Context c, WineWindow win )
         {
             super( c );
             window = win;
-            is_client = client;
             setSurfaceTextureListener( this );
             setVisibility( VISIBLE );
-            // Windows composites a client surface opaque; Android swapchains only offer inherited alpha
-            setOpaque( client );
-            setFocusable( !client );
-            setFocusableInTouchMode( !client );
+            setOpaque( false );
+            setFocusable( true );
+            setFocusableInTouchMode( true );
         }
 
         public WineWindow get_window()
@@ -691,44 +711,24 @@ public class WineActivity extends Activity
         }
 
         @Override
-        protected void onAttachedToWindow()
-        {
-            super.onAttachedToWindow();
-            if (is_client) show_client_surface();
-        }
-
-        // A detached view forgets its texture and would make another one when it is shown again
-        public void show_client_surface()
-        {
-            SurfaceTexture surftex = window.client_surftex;
-            if (!isAttachedToWindow() || surftex == getSurfaceTexture()) return;
-            surftex.setDefaultBufferSize( Math.max( 1, getWidth() ), Math.max( 1, getHeight() ));
-            setSurfaceTexture( surftex );
-            window.update_surface( true );
-        }
-
-        @Override
         public void onSurfaceTextureAvailable( SurfaceTexture surftex, int width, int height )
         {
-            Log.i( LOGTAG, String.format( "onSurfaceTextureAvailable win %08x %dx%d %s",
-                                          window.hwnd, width, height, is_client ? "client" : "whole" ));
+            Log.i( LOGTAG, String.format( "onSurfaceTextureAvailable win %08x %dx%d", window.hwnd, width, height ));
             window.set_window_surface( surftex );
         }
 
         @Override
         public void onSurfaceTextureSizeChanged( SurfaceTexture surftex, int width, int height )
         {
-            Log.i( LOGTAG, String.format( "onSurfaceTextureSizeChanged win %08x %dx%d %s",
-                                          window.hwnd, width, height, is_client ? "client" : "whole" ));
-            window.update_surface( is_client );
+            Log.i( LOGTAG, String.format( "onSurfaceTextureSizeChanged win %08x %dx%d", window.hwnd, width, height ));
+            window.update_window_surface();
         }
 
         @Override
         public boolean onSurfaceTextureDestroyed( SurfaceTexture surftex )
         {
-            Log.i( LOGTAG, String.format( "onSurfaceTextureDestroyed win %08x %s",
-                                          window.hwnd, is_client ? "client" : "whole" ));
-            if (!is_client) window.set_window_surface( null );
+            Log.i( LOGTAG, String.format( "onSurfaceTextureDestroyed win %08x", window.hwnd ));
+            window.set_window_surface( null );
             return false;  // hold on to the texture since the app may still be using it
         }
 
@@ -746,7 +746,6 @@ public class WineActivity extends Activity
         @Override
         public boolean onGenericMotionEvent( MotionEvent event )
         {
-            if (is_client) return false;  // let the whole window handle it
             if (window.parent != null && window.parent != desktop_window) return false;  // let the parent handle it
 
             if ((event.getSource() & InputDevice.SOURCE_CLASS_POINTER) != 0)
@@ -775,7 +774,6 @@ public class WineActivity extends Activity
         @Override
         public boolean onTouchEvent( MotionEvent event )
         {
-            if (is_client) return false;  // let the whole window handle it
             if (window.parent != null && window.parent != desktop_window) return false;  // let the parent handle it
 
             int[] pos = new int[2];
@@ -857,11 +855,12 @@ public class WineActivity extends Activity
     {
         Log.i( LOGTAG, "create desktop view ");
         setContentView( top_view = new TopView( this ));
+        top_view.setBackgroundColor( Color.BLACK );  // around a desktop of another shape
         progress_dialog.dismiss();
         wine_config_changed( getResources().getConfiguration().densityDpi );
     }
 
-    public void create_window( int hwnd, boolean is_desktop, int parent, SurfaceTexture surftex, Surface surface )
+    public void create_window( int hwnd, boolean is_desktop, int parent )
     {
         WineWindow win = get_window( hwnd );
         if (win == null)
@@ -877,7 +876,12 @@ public class WineActivity extends Activity
                 desktop_window.window_group.get_content_view().requestFocus();
             }
         }
-        if (surftex != null) win.create_client_view( surftex, surface );
+    }
+
+    public void create_client_view( int hwnd )
+    {
+        WineWindow win = get_window( hwnd );
+        if (win != null) win.create_client_view();
     }
 
     public void destroy_window( int hwnd )
@@ -928,13 +932,14 @@ public class WineActivity extends Activity
         postToUiThread( new Runnable() { public void run() { create_desktop_view(); }} );
     }
 
-    // Returns the surface a client window draws to for its whole life, null for a whole window
-    public Surface createWindow( final int hwnd, final boolean is_desktop, final boolean opengl, final int parent )
+    public void createWindow( final int hwnd, final boolean is_desktop, final int parent )
     {
-        final SurfaceTexture surftex = opengl ? new SurfaceTexture( false ) : null;
-        final Surface surface = opengl ? new Surface( surftex ) : null;
-        postToUiThread( new Runnable() { public void run() { create_window( hwnd, is_desktop, parent, surftex, surface ); }} );
-        return surface;
+        postToUiThread( new Runnable() { public void run() { create_window( hwnd, is_desktop, parent ); }} );
+    }
+
+    public void createClientView( final int hwnd )
+    {
+        postToUiThread( new Runnable() { public void run() { create_client_view( hwnd ); }} );
     }
 
     public void destroyWindow( final int hwnd )
