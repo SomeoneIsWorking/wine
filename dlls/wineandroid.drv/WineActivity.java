@@ -97,8 +97,27 @@ public class WineActivity extends Activity
         WindowInsetsController insets = getWindow().getDecorView().getWindowInsetsController();
         insets.hide( WindowInsets.Type.systemBars() );
         insets.setSystemBarsBehavior( WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE );
+        request_refresh_rate( getIntent().getIntExtra( "refresh_rate", 0 ) );
 
         new Thread( new Runnable() { public void run() { loadWine( null ); }} ).start();
+    }
+
+    /* the system keeps an app at 60 Hz until its window names a faster mode */
+    private void request_refresh_rate( int rate )
+    {
+        if (rate <= 0) return;
+        android.view.Display.Mode current = getDisplay().getMode();
+        for (android.view.Display.Mode mode : getDisplay().getSupportedModes())
+        {
+            if (mode.getPhysicalWidth() != current.getPhysicalWidth()) continue;
+            if (mode.getPhysicalHeight() != current.getPhysicalHeight()) continue;
+            if (Math.round( mode.getRefreshRate() ) != rate) continue;
+            android.view.WindowManager.LayoutParams attributes = getWindow().getAttributes();
+            attributes.preferredDisplayModeId = mode.getModeId();
+            getWindow().setAttributes( attributes );
+            return;
+        }
+        Log.w( LOGTAG, "the display has no mode of " + rate + " Hz at its size" );
     }
 
     @TargetApi(21)
