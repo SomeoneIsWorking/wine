@@ -132,6 +132,7 @@ struct native_win_wrapper
     struct AHardwareBuffer       *locked_buffer;
     HWND                          hwnd;
     BOOL                          opengl;
+    BOOL                          sizing_queue;  /* a swap chain is being made and has not set its buffer count */
     LONG                          ref;
 };
 
@@ -1249,6 +1250,9 @@ static int query( const ANativeWindow *window, int what, int *value )
     ret = android_ioctl( IOCTL_QUERY, &query, sizeof(query), &query, &size, NULL );
     TRACE( "hwnd %p what %d got %d -> %p\n", win->hwnd, what, query.value, value );
     if (!ret) *value = query.value;
+    /* The Vulkan loader adds this minimum, less one, to the images a swap chain asked for. Windows drivers
+     * make as many as were asked for, and games size their arrays by that. */
+    if (!ret && what == NATIVE_WINDOW_MIN_UNDEQUEUED_BUFFERS && win->sizing_queue) *value = 1;
     return ret;
 }
 
@@ -1293,6 +1297,7 @@ static int perform( ANativeWindow *window, int operation, ... )
     case NATIVE_WINDOW_ENABLE_FRAME_TIMESTAMPS:
     case NATIVE_WINDOW_SET_AUTO_PREROTATION:
         perf.args[0] = va_arg( args, int );
+        if (operation == NATIVE_WINDOW_SET_SCALING_MODE) win->sizing_queue = TRUE;
         TRACE( "hwnd %p %s arg %d\n", win->hwnd, names[operation], perf.args[0] );
         break;
     case NATIVE_WINDOW_SET_PRESENT_MODE:
@@ -1344,6 +1349,7 @@ static int perform( ANativeWindow *window, int operation, ... )
     }
     case NATIVE_WINDOW_SET_BUFFER_COUNT:
         perf.args[0] = va_arg( args, size_t );
+        win->sizing_queue = FALSE;
         TRACE( "hwnd %p %s count %d\n", win->hwnd, names[operation], perf.args[0] );
         break;
     case NATIVE_WINDOW_SET_BUFFERS_DIMENSIONS:

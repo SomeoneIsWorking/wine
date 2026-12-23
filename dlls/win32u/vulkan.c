@@ -2259,6 +2259,9 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     create_info_host.imageExtent.width = max( create_info_host.imageExtent.width, capabilities.minImageExtent.width );
     create_info_host.imageExtent.height = max( create_info_host.imageExtent.height, capabilities.minImageExtent.height );
 
+    /* games ask for the two images that Windows drivers offer */
+    create_info_host.minImageCount = max( create_info_host.minImageCount, capabilities.minImageCount );
+
     if (!is_color_space_supported( physical_device, surface, create_info->imageFormat, VK_COLOR_SPACE_PASS_THROUGH_EXT ))
         client_surface_set_color_space( surface->client, -1 );
     else if (client_surface_set_color_space( surface->client, create_info->imageColorSpace ))
