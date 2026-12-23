@@ -224,6 +224,11 @@ struct gpu_info
 
 extern BOOL get_vulkan_gpus( struct list *gpus );
 
+/* vulkan_passes.c */
+struct vulkan_device;
+extern void vulkan_merge_render_passes( struct vulkan_device *device );
+extern void vulkan_forget_render_passes( struct vulkan_device *device );
+
 extern int d3dkmt_object_get_fd( D3DKMT_HANDLE local );
 extern NTSTATUS d3dkmt_destroy_mutex( D3DKMT_HANDLE local );
 

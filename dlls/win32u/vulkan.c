@@ -884,6 +884,9 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
     if (!device->p_##name) TRACE( "Device proc %s not found.\n", #name );
     ALL_VK_DEVICE_FUNCS
 #undef USE_VK_FUNC
+#ifdef __ANDROID__
+    vulkan_merge_render_passes( device );
+#endif
 
     for (i = 0; i < create_info->queueCreateInfoCount; i++) init_device_queues( device, create_info->pQueueCreateInfos + i, client_device );
 
@@ -911,6 +914,7 @@ static void win32u_vkDestroyDevice( VkDevice client_device, const VkAllocationCa
     if (!device) return;
 
     device->p_vkDestroyDevice( device->host.device, NULL /* pAllocator */ );
+    vulkan_forget_render_passes( device );
     for (i = 0; i < device->queue_count; i++)
         instance->p_remove_object( instance, &device->queues[i].obj );
     instance->p_remove_object( instance, &device->obj );
