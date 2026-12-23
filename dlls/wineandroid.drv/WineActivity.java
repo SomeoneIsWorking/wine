@@ -412,6 +412,10 @@ public class WineActivity extends Activity
             win_map.remove( this );
             if (parent != null) parent.children.remove( this );
             destroy_window_groups();
+            if (client_surface == null) return;
+            client_surface.release();
+            client_surftex.release();
+            client_surface = null;
         }
 
         public WineWindowGroup create_window_groups()
@@ -453,12 +457,16 @@ public class WineActivity extends Activity
             return window_group;
         }
 
-        public void create_client_view()
+        // The view shows the texture whose surface the driver already draws to
+        public void create_client_view( SurfaceTexture surftex, Surface surface )
         {
+            client_surftex = surftex;
+            client_surface = surface;
             if (client_group == null) create_window_groups();
             Log.i( LOGTAG, String.format( "creating client view %08x %s", hwnd, client_rect ));
-            client_group.create_view( true ).layout( 0, 0, client_rect.right - client_rect.left,
-                                                     client_rect.bottom - client_rect.top );
+            WineView view = client_group.create_view( true );
+            view.layout( 0, 0, client_rect.right - client_rect.left, client_rect.bottom - client_rect.top );
+            view.show_client_surface();
         }
 
         protected void add_view_to_parent()
@@ -569,7 +577,7 @@ public class WineActivity extends Activity
             return hwnd;
         }
 
-        private void update_surface( boolean is_client )
+        public void update_surface( boolean is_client )
         {
             if (is_client)
             {
@@ -583,27 +591,15 @@ public class WineActivity extends Activity
             }
         }
 
-        public void set_surface( SurfaceTexture surftex, boolean is_client )
+        public void set_window_surface( SurfaceTexture surftex )
         {
-            if (is_client)
+            if (surftex == null) window_surface = null;
+            else if (surftex != window_surftex)
             {
-                if (surftex == null) client_surface = null;
-                else if (surftex != client_surftex)
-                {
-                    client_surftex = surftex;
-                    client_surface = new Surface( surftex );
-                }
+                window_surftex = surftex;
+                window_surface = new Surface( surftex );
             }
-            else
-            {
-                if (surftex == null) window_surface = null;
-                else if (surftex != window_surftex)
-                {
-                    window_surftex = surftex;
-                    window_surface = new Surface( surftex );
-                }
-            }
-            update_surface( is_client );
+            update_surface( false );
         }
 
         public void get_event_pos( MotionEvent event, int[] pos )
@@ -695,11 +691,28 @@ public class WineActivity extends Activity
         }
 
         @Override
+        protected void onAttachedToWindow()
+        {
+            super.onAttachedToWindow();
+            if (is_client) show_client_surface();
+        }
+
+        // A detached view forgets its texture and would make another one when it is shown again
+        public void show_client_surface()
+        {
+            SurfaceTexture surftex = window.client_surftex;
+            if (!isAttachedToWindow() || surftex == getSurfaceTexture()) return;
+            surftex.setDefaultBufferSize( Math.max( 1, getWidth() ), Math.max( 1, getHeight() ));
+            setSurfaceTexture( surftex );
+            window.update_surface( true );
+        }
+
+        @Override
         public void onSurfaceTextureAvailable( SurfaceTexture surftex, int width, int height )
         {
             Log.i( LOGTAG, String.format( "onSurfaceTextureAvailable win %08x %dx%d %s",
                                           window.hwnd, width, height, is_client ? "client" : "whole" ));
-            window.set_surface( surftex, is_client );
+            window.set_window_surface( surftex );
         }
 
         @Override
@@ -707,7 +720,7 @@ public class WineActivity extends Activity
         {
             Log.i( LOGTAG, String.format( "onSurfaceTextureSizeChanged win %08x %dx%d %s",
                                           window.hwnd, width, height, is_client ? "client" : "whole" ));
-            window.set_surface( surftex, is_client);
+            window.update_surface( is_client );
         }
 
         @Override
@@ -715,7 +728,7 @@ public class WineActivity extends Activity
         {
             Log.i( LOGTAG, String.format( "onSurfaceTextureDestroyed win %08x %s",
                                           window.hwnd, is_client ? "client" : "whole" ));
-            window.set_surface( null, is_client );
+            if (!is_client) window.set_window_surface( null );
             return false;  // hold on to the texture since the app may still be using it
         }
 
@@ -848,7 +861,7 @@ public class WineActivity extends Activity
         wine_config_changed( getResources().getConfiguration().densityDpi );
     }
 
-    public void create_window( int hwnd, boolean is_desktop, boolean opengl, int parent )
+    public void create_window( int hwnd, boolean is_desktop, int parent, SurfaceTexture surftex, Surface surface )
     {
         WineWindow win = get_window( hwnd );
         if (win == null)
@@ -864,7 +877,7 @@ public class WineActivity extends Activity
                 desktop_window.window_group.get_content_view().requestFocus();
             }
         }
-        if (opengl) win.create_client_view();
+        if (surftex != null) win.create_client_view( surftex, surface );
     }
 
     public void destroy_window( int hwnd )
@@ -915,9 +928,13 @@ public class WineActivity extends Activity
         postToUiThread( new Runnable() { public void run() { create_desktop_view(); }} );
     }
 
-    public void createWindow( final int hwnd, final boolean is_desktop, final boolean opengl, final int parent )
+    // Returns the surface a client window draws to for its whole life, null for a whole window
+    public Surface createWindow( final int hwnd, final boolean is_desktop, final boolean opengl, final int parent )
     {
-        postToUiThread( new Runnable() { public void run() { create_window( hwnd, is_desktop, opengl, parent ); }} );
+        final SurfaceTexture surftex = opengl ? new SurfaceTexture( false ) : null;
+        final Surface surface = opengl ? new Surface( surftex ) : null;
+        postToUiThread( new Runnable() { public void run() { create_window( hwnd, is_desktop, parent, surftex, surface ); }} );
+        return surface;
     }
 
     public void destroyWindow( final int hwnd )

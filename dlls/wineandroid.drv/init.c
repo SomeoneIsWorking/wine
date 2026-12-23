@@ -363,16 +363,10 @@ DECL_FUNCPTR( ALooper_forThread );
 DECL_FUNCPTR( ALooper_addFd );
 DECL_FUNCPTR( ALooper_removeFd );
 DECL_FUNCPTR( ALooper_release );
-DECL_FUNCPTR( AImageReader_newWithUsage );
-DECL_FUNCPTR( AImageReader_getWindow );
-DECL_FUNCPTR( AImageReader_setImageListener );
-DECL_FUNCPTR( AImageReader_acquireLatestImage );
-DECL_FUNCPTR( AImageReader_delete );
-DECL_FUNCPTR( AImage_delete );
 
 static void load_android_libs(void)
 {
-    void *libandroid, *liblog, *libmediandk;
+    void *libandroid, *liblog;
 
     if (!(libandroid = dlopen( "libandroid.so", RTLD_GLOBAL )))
     {
@@ -383,12 +377,6 @@ static void load_android_libs(void)
     if (!(liblog = dlopen( "liblog.so", RTLD_GLOBAL )))
     {
         ERR( "failed to load liblog.so: %s\n", dlerror() );
-        abort();
-        return;
-    }
-    if (!(libmediandk = dlopen( "libmediandk.so", RTLD_GLOBAL )))
-    {
-        ERR( "failed to load libmediandk.so: %s\n", dlerror() );
         abort();
         return;
     }
@@ -409,12 +397,6 @@ static void load_android_libs(void)
     LOAD_FUNCPTR( libandroid, ALooper_addFd );
     LOAD_FUNCPTR( libandroid, ALooper_removeFd );
     LOAD_FUNCPTR( libandroid, ALooper_release );
-    LOAD_FUNCPTR( libmediandk, AImageReader_newWithUsage );
-    LOAD_FUNCPTR( libmediandk, AImageReader_getWindow );
-    LOAD_FUNCPTR( libmediandk, AImageReader_setImageListener );
-    LOAD_FUNCPTR( libmediandk, AImageReader_acquireLatestImage );
-    LOAD_FUNCPTR( libmediandk, AImageReader_delete );
-    LOAD_FUNCPTR( libmediandk, AImage_delete );
 }
 
 #undef DECL_FUNCPTR

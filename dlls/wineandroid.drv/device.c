@@ -117,15 +117,6 @@ struct native_win_data
     int                         api;
     int                         buffer_format;
     int                         swap_interval;
-    /* buffer queue settings the client made, replayed on a parent that replaces the current one */
-    size_t                      buffer_count;
-    int                         buffers_width;
-    int                         buffers_height;
-    uint64_t                    usage;
-    int                         dataspace;
-    int                         transform;
-    int                         scaling_mode;
-    AImageReader               *offscreen;  /* consumer of an opengl client until its view has a surface */
 };
 
 /* wrapper for a native window in the context of the client (non-Java) process */
@@ -374,8 +365,6 @@ static void release_native_window( struct native_win_data *data )
         if (buffer) pAHardwareBuffer_release( buffer );
     }
     buffer_cache_init( &data->buffers );
-    if (data->offscreen) pAImageReader_delete( data->offscreen );
-    data->offscreen = NULL;
 }
 
 static void free_native_win_data( struct native_win_data *data )
@@ -414,40 +403,6 @@ static void set_native_window_parent( struct native_win_data *data, struct ANati
     if (data->api) win->perform( win, NATIVE_WINDOW_API_CONNECT, data->api );
     win->perform( win, NATIVE_WINDOW_SET_BUFFERS_FORMAT, data->buffer_format );
     win->setSwapInterval( win, data->swap_interval );
-    if (data->buffer_count) win->perform( win, NATIVE_WINDOW_SET_BUFFER_COUNT, data->buffer_count );
-    if (data->buffers_width) win->perform( win, NATIVE_WINDOW_SET_BUFFERS_DIMENSIONS, data->buffers_width, data->buffers_height );
-    if (data->usage) win->perform( win, NATIVE_WINDOW_SET_USAGE64, data->usage );
-    if (data->dataspace) win->perform( win, NATIVE_WINDOW_SET_BUFFERS_DATASPACE, data->dataspace );
-    if (data->transform) win->perform( win, NATIVE_WINDOW_SET_BUFFERS_TRANSFORM, data->transform );
-    if (data->scaling_mode) win->perform( win, NATIVE_WINDOW_SET_SCALING_MODE, data->scaling_mode );
-}
-
-static void drain_offscreen( void *context, AImageReader *reader )
-{
-    AImage *image;
-
-    if (pAImageReader_acquireLatestImage( reader, &image ) == AMEDIA_OK) pAImage_delete( image );
-}
-
-/* Vulkan needs a buffer queue as soon as the client exists; the UI thread's view comes later, or
- * never while the window is hidden, so frames go to a reader nobody shows until then. */
-static void create_offscreen_parent( struct native_win_data *data )
-{
-    AImageReader_ImageListener listener = { .context = NULL, .onImageAvailable = drain_offscreen };
-    ANativeWindow *win;
-
-    if (pAImageReader_newWithUsage( 1, 1, AIMAGE_FORMAT_PRIVATE,
-                                    AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
-                                    4, &data->offscreen ) != AMEDIA_OK)
-    {
-        LOG( ERR, "%p offscreen reader failed\n", data->hwnd );
-        data->offscreen = NULL;
-        return;
-    }
-    pAImageReader_setImageListener( data->offscreen, &listener );
-    pAImageReader_getWindow( data->offscreen, &win );
-    pANativeWindow_acquire( win );
-    set_native_window_parent( data, win );
 }
 
 /* register a native window received from the UI thread for use in ioctls */
@@ -522,7 +477,7 @@ static int createDesktopView_ioctl( JNIEnv* env, void *data, DWORD in_size, DWOR
 static int createWindow_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size, ULONG_PTR *ret_size, int *reply_fd )
 {
     static jmethodID method;
-    jobject object;
+    jobject object, surface;
     struct ioctl_android_create_window *res = data;
     struct native_win_data *win_data;
 
@@ -533,11 +488,15 @@ static int createWindow_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out
 
     LOG( TRACE, "hwnd %08x opengl %u parent %08x\n", res->hdr.hwnd, res->hdr.opengl, res->parent );
 
-    if (res->hdr.opengl) create_offscreen_parent( win_data );
+    if (!(object = load_java_method( env, &method, "createWindow", "(IZZI)Landroid/view/Surface;" ))) return -ENOSYS;
 
-    if (!(object = load_java_method( env, &method, "createWindow", "(IZZI)V" ))) return -ENOSYS;
-
-    (*env)->CallVoidMethod( env, object, method, res->hdr.hwnd, res->is_desktop, res->hdr.opengl, res->parent );
+    surface = (*env)->CallObjectMethod( env, object, method, res->hdr.hwnd, res->is_desktop, res->hdr.opengl, res->parent );
+    if (surface)
+    {
+        /* a swap chain is made on the client window at once and must keep its buffer queue */
+        set_native_window_parent( win_data, pANativeWindow_fromSurface( env, surface ));
+        (*env)->DeleteLocalRef( env, surface );
+    }
     return 0;
 }
 
@@ -743,19 +702,15 @@ static int perform_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size
         break;
     case NATIVE_WINDOW_SET_USAGE:
         ret = parent->perform( parent, res->operation, res->args[0] );
-        if (!ret) win_data->usage = (uint32_t)res->args[0];
         break;
     case NATIVE_WINDOW_SET_BUFFERS_TRANSFORM:
         ret = parent->perform( parent, res->operation, res->args[0] );
-        if (!ret) win_data->transform = res->args[0];
         break;
     case NATIVE_WINDOW_SET_SCALING_MODE:
         ret = parent->perform( parent, res->operation, res->args[0] );
-        if (!ret) win_data->scaling_mode = res->args[0];
         break;
     case NATIVE_WINDOW_SET_BUFFERS_DATASPACE:
         ret = parent->perform( parent, res->operation, res->args[0] );
-        if (!ret) win_data->dataspace = res->args[0];
         break;
     case NATIVE_WINDOW_SET_BUFFERS_STICKY_TRANSFORM:
     case NATIVE_WINDOW_SET_SHARED_BUFFER_MODE:
@@ -767,7 +722,6 @@ static int perform_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size
         break;
     case NATIVE_WINDOW_SET_USAGE64:
         ret = parent->perform( parent, res->operation, (uint32_t)res->args[0] | ((uint64_t)res->args[1] << 32) );
-        if (!ret) win_data->usage = (uint32_t)res->args[0] | ((uint64_t)res->args[1] << 32);
         break;
     case NATIVE_WINDOW_SET_DEQUEUE_TIMEOUT:
         ret = parent->perform( parent, res->operation, (uint32_t)res->args[0] | ((int64_t)res->args[1] << 32) );
@@ -800,15 +754,9 @@ static int perform_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size
     }
     case NATIVE_WINDOW_SET_BUFFER_COUNT:
         ret = parent->perform( parent, res->operation, (size_t)res->args[0] );
-        if (!ret) win_data->buffer_count = res->args[0];
         break;
     case NATIVE_WINDOW_SET_BUFFERS_DIMENSIONS:
         ret = parent->perform( parent, res->operation, res->args[0], res->args[1] );
-        if (!ret)
-        {
-            win_data->buffers_width = res->args[0];
-            win_data->buffers_height = res->args[1];
-        }
         break;
     case NATIVE_WINDOW_SET_BUFFERS_USER_DIMENSIONS:
         ret = parent->perform( parent, res->operation, res->args[0], res->args[1] );

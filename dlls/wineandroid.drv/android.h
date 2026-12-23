@@ -30,7 +30,6 @@
 #include <android/input.h>
 #include <android/looper.h>
 #include <android/native_window_jni.h>
-#include <media/NdkImageReader.h>
 
 #include "windef.h"
 #include "winbase.h"
@@ -67,12 +66,6 @@ DECL_FUNCPTR( ALooper_forThread );
 DECL_FUNCPTR( ALooper_addFd );
 DECL_FUNCPTR( ALooper_removeFd );
 DECL_FUNCPTR( ALooper_release );
-DECL_FUNCPTR( AImageReader_newWithUsage );
-DECL_FUNCPTR( AImageReader_getWindow );
-DECL_FUNCPTR( AImageReader_setImageListener );
-DECL_FUNCPTR( AImageReader_acquireLatestImage );
-DECL_FUNCPTR( AImageReader_delete );
-DECL_FUNCPTR( AImage_delete );
 #endif
 
 #undef DECL_FUNCPTR
