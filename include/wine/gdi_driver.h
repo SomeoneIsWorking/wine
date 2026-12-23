@@ -265,6 +265,8 @@ struct client_surface_funcs
     void (*present)( struct client_surface *surface, HDC hdc );
     /* try to set the client surface color space directly for vulkan pass-through */
     BOOL (*set_color_space)( struct client_surface *surface, VkColorSpaceKHR color_space );
+    /* the image format of a swapchain about to be made, for hosts whose windows allocate the images */
+    void (*set_image_format)( struct client_surface *surface, VkFormat format );
 };
 
 struct client_surface

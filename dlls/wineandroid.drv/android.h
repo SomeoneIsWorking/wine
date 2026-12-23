@@ -87,6 +87,7 @@ extern void createDesktopView( int *event_source );
 extern void register_native_window( HWND hwnd, struct ANativeWindow *win, BOOL client );
 extern struct ANativeWindow *create_ioctl_window( HWND hwnd, BOOL opengl );
 extern struct ANativeWindow *grab_ioctl_window( struct ANativeWindow *window );
+extern void set_ioctl_window_bgra( struct ANativeWindow *window, BOOL bgra );
 extern void release_ioctl_window( struct ANativeWindow *window );
 extern void destroy_ioctl_window( HWND hwnd, BOOL opengl );
 extern int ioctl_window_pos_changed( HWND hwnd, const struct window_rects *rects,

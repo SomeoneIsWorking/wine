@@ -132,6 +132,7 @@ struct native_win_wrapper
     struct AHardwareBuffer       *locked_buffer;
     HWND                          hwnd;
     BOOL                          opengl;
+    BOOL                          bgra;          /* the swap chain's images are BGRA */
     BOOL                          sizing_queue;  /* a swap chain is being made and has not set its buffer count */
     LONG                          ref;
 };
@@ -1298,6 +1299,7 @@ static int perform( ANativeWindow *window, int operation, ... )
     case NATIVE_WINDOW_SET_AUTO_PREROTATION:
         perf.args[0] = va_arg( args, int );
         if (operation == NATIVE_WINDOW_SET_SCALING_MODE) win->sizing_queue = TRUE;
+        if (operation == NATIVE_WINDOW_SET_BUFFERS_FORMAT && win->bgra && perf.args[0] == PF_RGBA_8888) perf.args[0] = PF_BGRA_8888;
         TRACE( "hwnd %p %s arg %d\n", win->hwnd, names[operation], perf.args[0] );
         break;
     case NATIVE_WINDOW_SET_PRESENT_MODE:
@@ -1489,6 +1491,13 @@ struct ANativeWindow *create_ioctl_window( HWND hwnd, BOOL opengl )
     android_ioctl( IOCTL_CREATE_WINDOW, &req, sizeof(req), NULL, NULL, NULL );
 
     return &win->win;
+}
+
+/* Android's Vulkan loader allocates RGBA buffers for BGRA images too, which shows red and blue swapped */
+void set_ioctl_window_bgra( struct ANativeWindow *window, BOOL bgra )
+{
+    struct native_win_wrapper *win = (struct native_win_wrapper *)window;
+    win->bgra = bgra;
 }
 
 struct ANativeWindow *grab_ioctl_window( struct ANativeWindow *window )

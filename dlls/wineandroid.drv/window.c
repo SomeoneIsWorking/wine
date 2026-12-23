@@ -1238,6 +1238,13 @@ static void android_client_surface_present( struct client_surface *client, HDC h
 {
 }
 
+static void android_client_surface_set_image_format( struct client_surface *client, VkFormat format )
+{
+    BOOL bgra = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
+
+    set_ioctl_window_bgra( client_surface_window( client ), bgra );
+}
+
 static const struct client_surface_funcs android_client_surface_funcs =
 {
     .size = sizeof(struct android_client_surface),
@@ -1245,6 +1252,7 @@ static const struct client_surface_funcs android_client_surface_funcs =
     .detach = android_client_surface_detach,
     .update = android_client_surface_update,
     .present = android_client_surface_present,
+    .set_image_format = android_client_surface_set_image_format,
 };
 
 struct client_surface *ANDROID_CreateClientSurface( HWND hwnd, int pixel_format, BOOL raw )
