@@ -47,6 +47,7 @@
 #include <AudioToolbox/AudioFormat.h>
 #include <AudioToolbox/AudioConverter.h>
 #include <AudioUnit/AudioUnit.h>
+#include <dispatch/dispatch.h>
 #include <os/lock.h>
 
 #undef LoadResource
@@ -88,6 +89,8 @@ struct coreaudio_stream
     DWORD flags;
     AUDCLNT_SHAREMODE share;
     HANDLE event;
+    dispatch_semaphore_t period_elapsed; /* from the device's thread to timer_loop */
+    UINT32 period_dev_frames, elapsed_frames;
 
     BOOL playing, please_quit;
     REFERENCE_TIME period;
@@ -455,6 +458,16 @@ static void close_dump(struct coreaudio_stream *stream)
     fclose(stream->dump);
 }
 
+/* The device has moved on by this many frames. Its thread isn't a Wine thread and can't set the event itself. */
+static void advance_period(struct coreaudio_stream *stream, UINT32 frames)
+{
+    stream->elapsed_frames += frames;
+    while(stream->elapsed_frames >= stream->period_dev_frames){
+        stream->elapsed_frames -= stream->period_dev_frames;
+        dispatch_semaphore_signal(stream->period_elapsed);
+    }
+}
+
 /* CA is pulling data from us */
 static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
         const AudioTimeStamp *ts, UInt32 bus, UInt32 nframes,
@@ -464,6 +477,8 @@ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
     UINT32 to_copy_bytes, to_copy_frames, chunk_bytes, lcl_offs_bytes;
 
     os_unfair_lock_lock(&stream->lock);
+
+    advance_period(stream, nframes);
 
     if(stream->playing){
         lcl_offs_bytes = stream->lcl_offs_frames * stream->fmt->nBlockAlign;
@@ -526,6 +541,8 @@ static OSStatus ca_capture_cb(void *user, AudioUnitRenderActionFlags *flags,
     UINT32 cap_wri_offs_frames;
 
     os_unfair_lock_lock(&stream->lock);
+
+    advance_period(stream, nframes);
 
     cap_wri_offs_frames = (stream->cap_offs_frames + stream->cap_held_frames) % stream->cap_bufsize_frames;
 
@@ -833,6 +850,15 @@ static NTSTATUS unix_create_stream(void *args)
 
     if(stream->flow == eRender) open_dump(stream);
 
+    stream->period_dev_frames = stream->period_frames;
+    if(stream->flow == eCapture) /* captured sound is converted later, playback before it gets here */
+        stream->period_dev_frames = muldiv(stream->period, stream->dev_desc.mSampleRate, 10000000);
+    stream->period_dev_frames = max(stream->period_dev_frames, 1);
+    if(!(stream->period_elapsed = dispatch_semaphore_create(0))){
+        params->result = E_OUTOFMEMORY;
+        goto end;
+    }
+
     input.inputProcRefCon = stream;
     if(stream->flow == eCapture){
         input.inputProc = ca_capture_cb;
@@ -884,6 +910,7 @@ end:
         if(stream->converter) AudioConverterDispose(stream->converter);
         if(stream->unit) AudioComponentInstanceDispose(stream->unit);
         close_dump(stream);
+        if(stream->period_elapsed) dispatch_release(stream->period_elapsed);
         free(stream->fmt);
         free(stream);
     } else {
@@ -902,6 +929,7 @@ static NTSTATUS unix_release_stream( void *args )
 
     if(params->timer_thread){
         stream->please_quit = TRUE;
+        dispatch_semaphore_signal(stream->period_elapsed);
         NtWaitForSingleObject(params->timer_thread, FALSE, NULL);
         NtClose(params->timer_thread);
     }
@@ -913,6 +941,7 @@ static NTSTATUS unix_release_stream( void *args )
 
     if(stream->converter) AudioConverterDispose(stream->converter);
     close_dump(stream);
+    dispatch_release(stream->period_elapsed);
     free(stream->resamp_buffer);
     free(stream->wrap_buffer);
     free(stream->cap_buffer);
@@ -1550,30 +1579,25 @@ static NTSTATUS unix_reset(void *args)
     return STATUS_SUCCESS;
 }
 
+/* Sets the event each time the device has played or recorded a period. A timer won't do: macOS lets
+ * sleeps run late by more than a period, and a short buffer runs empty. */
 static NTSTATUS unix_timer_loop(void *args)
 {
     struct timer_loop_params *params = args;
     struct coreaudio_stream *stream = handle_get_stream(params->stream);
-    LARGE_INTEGER delay, next, last;
-    int adjust;
+    LARGE_INTEGER delay;
 
-    delay.QuadPart = -stream->period;
-    NtQueryPerformanceCounter(&last, NULL);
-    next.QuadPart = last.QuadPart + stream->period;
+    /* periods from before the start don't count */
+    while(!dispatch_semaphore_wait(stream->period_elapsed, DISPATCH_TIME_NOW));
 
+    delay.QuadPart = -stream->period / 2;
     while(!stream->please_quit){
         NtSetEvent(stream->event, NULL);
-        NtDelayExecution(FALSE, &delay);
-        NtQueryPerformanceCounter(&last, NULL);
-
-        adjust = next.QuadPart - last.QuadPart;
-        if(adjust > stream->period / 2)
-            adjust = stream->period / 2;
-        else if(adjust < -stream->period / 2)
-            adjust = -stream->period / 2;
-
-        delay.QuadPart = -(stream->period + adjust);
-        next.QuadPart += stream->period;
+        /* a device can take several periods at once: keep their events apart, or the program sees only one */
+        if(!dispatch_semaphore_wait(stream->period_elapsed, DISPATCH_TIME_NOW))
+            NtDelayExecution(FALSE, &delay);
+        else /* a device that has stopped mustn't leave the program waiting for good */
+            dispatch_semaphore_wait(stream->period_elapsed, dispatch_time(DISPATCH_TIME_NOW, 10 * stream->period * 100));
     }
 
     return STATUS_SUCCESS;
