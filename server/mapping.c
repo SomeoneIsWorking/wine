@@ -1879,7 +1879,8 @@ DECL_HANDLER(get_mapping_filename)
 
     if (!(process = get_process_from_handle( req->process, PROCESS_QUERY_INFORMATION ))) return;
 
-    if ((view = find_mapped_addr( process, req->addr )) && get_view_nt_name( view, &name ))
+    if ((view = find_mapped_addr( process, get_process_address( process, req->addr ))) &&
+        get_view_nt_name( view, &name ))
     {
         reply->len = name.len;
         if (name.len > get_reply_max_size()) set_error( STATUS_BUFFER_OVERFLOW );

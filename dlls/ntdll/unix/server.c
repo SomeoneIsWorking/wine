@@ -390,6 +390,18 @@ static NTSTATUS invoke_user_apc( CONTEXT *context, const struct user_apc *apc, N
 
 
 /***********************************************************************
+ *           get_apc_address_limit
+ *
+ * Memory that another process allocates in a 32-bit one has to be within its reach.
+ */
+static ULONG_PTR get_apc_address_limit( const void *addr, ULONG_PTR limit )
+{
+    if (!addr && !limit && is_wow64()) return user_space_wow_limit;
+    return limit;
+}
+
+
+/***********************************************************************
  *              invoke_system_apc
  */
 static void invoke_system_apc( const union apc_call *call, union apc_result *result, BOOL self )
@@ -429,7 +441,8 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
         if ((ULONG_PTR)addr == call->virtual_alloc.addr && size == call->virtual_alloc.size &&
             bits == call->virtual_alloc.zero_bits)
         {
-            result->virtual_alloc.status = NtAllocateVirtualMemory( NtCurrentProcess(), &addr, bits, &size,
+            result->virtual_alloc.status = NtAllocateVirtualMemory( NtCurrentProcess(), &addr,
+                                                                    get_apc_address_limit( addr, bits ), &size,
                                                                     call->virtual_alloc.op_type,
                                                                     call->virtual_alloc.prot );
             result->virtual_alloc.addr = wine_server_client_ptr( addr );
@@ -442,6 +455,7 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
         MEM_ADDRESS_REQUIREMENTS r;
         MEM_EXTENDED_PARAMETER ext[2];
         ULONG count = 0;
+        ULONG_PTR limit_high;
 
         result->type = call->type;
         addr = wine_server_get_ptr( call->virtual_alloc_ex.addr );
@@ -451,14 +465,15 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
             result->virtual_alloc_ex.status = STATUS_WORKING_SET_LIMIT_RANGE;
             break;
         }
-        if (call->virtual_alloc_ex.limit_low || call->virtual_alloc_ex.limit_high || call->virtual_alloc_ex.align)
+        limit_high = get_apc_address_limit( addr, call->virtual_alloc_ex.limit_high );
+        if (call->virtual_alloc_ex.limit_low || limit_high || call->virtual_alloc_ex.align)
         {
             SYSTEM_BASIC_INFORMATION sbi;
-            SIZE_T limit_low, limit_high, align;
+            SIZE_T limit_low, align;
 
             virtual_get_system_info( &sbi, is_wow64() );
             limit_low = call->virtual_alloc_ex.limit_low;
-            limit_high = min( (ULONG_PTR)sbi.HighestUserAddress, call->virtual_alloc_ex.limit_high );
+            limit_high = min( (ULONG_PTR)sbi.HighestUserAddress, limit_high );
             align = call->virtual_alloc_ex.align;
             if (limit_low != call->virtual_alloc_ex.limit_low || align != call->virtual_alloc_ex.align)
             {
@@ -587,7 +602,8 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
             offset.QuadPart = call->map_view.offset;
             result->map_view.status = NtMapViewOfSection( wine_server_ptr_handle(call->map_view.handle),
                                                           NtCurrentProcess(),
-                                                          &addr, bits, 0, &offset, &size, 0,
+                                                          &addr, get_apc_address_limit( addr, bits ), 0,
+                                                          &offset, &size, 0,
                                                           call->map_view.alloc_type, call->map_view.prot );
             result->map_view.addr = wine_server_client_ptr( addr );
             result->map_view.size = size;
@@ -614,12 +630,13 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
             result->map_view_ex.status = STATUS_WORKING_SET_LIMIT_RANGE;
             break;
         }
-        if (call->map_view_ex.limit_low || call->map_view_ex.limit_high)
+        limit_high = get_apc_address_limit( addr, call->map_view_ex.limit_high );
+        if (limit_low || limit_high)
         {
             SYSTEM_BASIC_INFORMATION sbi;
 
             virtual_get_system_info( &sbi, is_wow64() );
-            limit_high = min( (ULONG_PTR)sbi.HighestUserAddress, call->map_view_ex.limit_high );
+            limit_high = min( (ULONG_PTR)sbi.HighestUserAddress, limit_high );
             addr_req.LowestStartingAddress = (void *)limit_low;
             addr_req.HighestEndingAddress = (void *)limit_high;
             addr_req.Alignment = 0;

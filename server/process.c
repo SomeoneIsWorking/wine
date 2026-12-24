@@ -1734,7 +1734,7 @@ DECL_HANDLER(read_process_memory)
         char *buffer = mem_alloc( len );
         if (buffer)
         {
-            if (read_process_memory( process, req->addr, len, buffer ))
+            if (read_process_memory( process, get_process_address( process, req->addr ), len, buffer ))
                 set_reply_data_ptr( buffer, len );
             else
                 free( buffer );
@@ -1752,7 +1752,8 @@ DECL_HANDLER(write_process_memory)
     {
         data_size_t len = get_req_data_size();
         reply->written = 0;
-        if (len) write_process_memory( process, req->addr, len, get_req_data(), &reply->written );
+        if (len) write_process_memory( process, get_process_address( process, req->addr ), len,
+                                       get_req_data(), &reply->written );
         release_object( process );
     }
 }

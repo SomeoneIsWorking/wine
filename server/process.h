@@ -157,6 +157,16 @@ static inline int is_wow64_process( struct process *process )
     return is_machine_64bit( native_machine ) && !is_machine_64bit( process->machine );
 }
 
+/* get an address in a process from the one another process gave; a 64-bit process knows only the low part of
+ * the addresses of a 32-bit one */
+static inline client_ptr_t get_process_address( struct process *process, client_ptr_t addr )
+{
+#ifdef WINE_WOW64_BASE
+    if (addr >= 0x10000 && !(addr >> 32) && is_wow64_process( process )) addr += WINE_WOW64_BASE;
+#endif
+    return addr;
+}
+
 static const unsigned int default_session_id = 1;
 
 #endif  /* __WINE_SERVER_PROCESS_H */

@@ -2051,6 +2051,27 @@ invalid_param:
     set_error( STATUS_INVALID_PARAMETER );
 }
 
+/* find the address that a call queued to a process is about */
+static client_ptr_t *get_apc_call_address( union apc_call *call )
+{
+    switch (call->type)
+    {
+    case APC_VIRTUAL_ALLOC:    return &call->virtual_alloc.addr;
+    case APC_VIRTUAL_ALLOC_EX: return &call->virtual_alloc_ex.addr;
+    case APC_VIRTUAL_FREE:     return &call->virtual_free.addr;
+    case APC_VIRTUAL_QUERY:    return &call->virtual_query.addr;
+    case APC_VIRTUAL_PROTECT:  return &call->virtual_protect.addr;
+    case APC_VIRTUAL_FLUSH:    return &call->virtual_flush.addr;
+    case APC_VIRTUAL_LOCK:     return &call->virtual_lock.addr;
+    case APC_VIRTUAL_UNLOCK:   return &call->virtual_unlock.addr;
+    case APC_MAP_VIEW:         return &call->map_view.addr;
+    case APC_MAP_VIEW_EX:      return &call->map_view_ex.addr;
+    case APC_UNMAP_VIEW:       return &call->unmap_view.addr;
+    case APC_CREATE_THREAD:    return &call->create_thread.func;
+    default:                   return NULL;
+    }
+}
+
 /* queue an APC for a thread or process */
 DECL_HANDLER(queue_apc)
 {
@@ -2151,7 +2172,9 @@ DECL_HANDLER(queue_apc)
         reply->self = (process == current->process);
         if (!reply->self)
         {
+            client_ptr_t *addr = get_apc_call_address( &apc->call );
             obj_handle_t handle = alloc_handle( current->process, apc, SYNCHRONIZE, 0 );
+            if (addr) *addr = get_process_address( process, *addr );
             if (handle)
             {
                 if (queue_apc( process, NULL, apc ))
