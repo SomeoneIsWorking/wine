@@ -61,6 +61,7 @@ AddReg=\
     ControlClass,\
     CurrentVersion,\
     Debugger,\
+    Games,\
     DirectX,\
     Fonts,\
     LicenseInformation,\
@@ -412,6 +413,11 @@ HKLM,%CurrentVersion%,"CommonFilesDir (x86)",,"%16427%"
 [CurrentVersionWow64.ntarm]
 HKLM,%CurrentVersion%,"ProgramFilesDir (Arm)",,"%16422%"
 HKLM,%CurrentVersion%,"CommonFilesDir (Arm)",,"%16427%"
+
+[Games]
+; Zuma's Revenge offers Hi-Res only on an NVIDIA or ATI card and a screen 1000 unscaled pixels high
+HKCU,Software\Wine\AppDefaults\popcapgame1.exe\X11 Driver,"ReportedGpu",,"1002:73df"
+HKCU,%CurrentVersionNT%\AppCompatFlags\Layers,"popcapgame1.exe",,"~ HIGHDPIAWARE"
 
 [Debugger]
 HKLM,%CurrentVersionNT%\AeDebug,"Debugger",2,"winedbg --auto %ld %ld"
