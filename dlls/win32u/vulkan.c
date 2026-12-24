@@ -699,6 +699,9 @@ static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_crea
     if (!instance->obj.p_##name) TRACE( "Instance proc %s not found.\n", #name );
     ALL_VK_INSTANCE_FUNCS
 #undef USE_VK_FUNC
+#ifdef __ANDROID__
+    vulkan_offer_copy_family( &instance->obj );
+#endif
 
     /* Cache physical devices for vkEnumeratePhysicalDevices within the instance as each vkPhysicalDevice is a dispatchable
      * object, which means we need to wrap the host physical devices and present those to the application.
@@ -853,7 +856,9 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
     struct vulkan_physical_device *physical_device = vulkan_physical_device_from_handle( client_physical_device );
     struct vulkan_instance *instance = physical_device->instance;
     VkDevice host_device, client_device = *client_device_ptr;
+    VkDeviceQueueCreateInfo *host_queues = NULL;
     struct vulkan_device *device;
+    VkDeviceCreateInfo host_info;
     unsigned int queue_count, i;
     struct mempool pool = {0};
     VkResult res;
@@ -874,7 +879,10 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
     device->extensions = client_device->extensions;
 
     if ((res = convert_device_create_info( physical_device, create_info, &pool, device ))) goto failed;
-    if ((res = instance->p_vkCreateDevice( physical_device->host.physical_device, create_info, NULL /* allocator */, &host_device ))) goto failed;
+    host_info = *create_info;
+    if ((host_queues = vulkan_get_host_queues( physical_device->host.physical_device, create_info, &host_info.queueCreateInfoCount )))
+        host_info.pQueueCreateInfos = host_queues;
+    if ((res = instance->p_vkCreateDevice( physical_device->host.physical_device, &host_info, NULL /* allocator */, &host_device ))) goto failed;
 
     vulkan_object_init_ptr( &device->obj, (UINT_PTR)host_device, &client_device->obj );
     device->physical_device = physical_device;
@@ -887,6 +895,14 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
 #ifdef __ANDROID__
     vulkan_merge_render_passes( device );
     vulkan_add_swapchain_image( device );
+    if (host_queues && !vulkan_translate_copy_family( device ))
+    {
+        vulkan_forget_swapchain_images( device );
+        vulkan_forget_render_passes( device );
+        device->p_vkDestroyDevice( host_device, NULL /* allocator */ );
+        res = VK_ERROR_OUT_OF_HOST_MEMORY;
+        goto failed;
+    }
 #endif
 
     for (i = 0; i < create_info->queueCreateInfoCount; i++) init_device_queues( device, create_info->pQueueCreateInfos + i, client_device );
@@ -902,6 +918,7 @@ failed:
         WARN( "Failed to create device, res %d\n", res );
         free( device );
     }
+    free( host_queues );
     mem_free( &pool );
     return res;
 }
@@ -914,6 +931,7 @@ static void win32u_vkDestroyDevice( VkDevice client_device, const VkAllocationCa
 
     if (!device) return;
 
+    vulkan_forget_copy_family( device );
     vulkan_forget_swapchain_images( device );
     device->p_vkDestroyDevice( device->host.device, NULL /* pAllocator */ );
     vulkan_forget_render_passes( device );
@@ -2195,6 +2213,7 @@ static VkResult win32u_vkGetPhysicalDeviceSurfaceFormats2KHR( VkPhysicalDevice c
 static VkBool32 win32u_vkGetPhysicalDeviceWin32PresentationSupportKHR( VkPhysicalDevice client_physical_device, uint32_t queue )
 {
     struct vulkan_physical_device *physical_device = vulkan_physical_device_from_handle( client_physical_device );
+    if (vulkan_is_copy_family( physical_device->host.physical_device, queue )) return VK_FALSE;
     return driver_funcs->p_get_physical_device_presentation_support( physical_device, queue );
 }
 

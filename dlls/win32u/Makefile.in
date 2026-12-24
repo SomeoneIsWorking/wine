@@ -57,5 +57,6 @@ SOURCES = \
 	vulkan_layer.c \
 	vulkan_images.c \
 	vulkan_passes.c \
+	vulkan_queues.c \
 	window.c \
 	winstation.c

@@ -233,6 +233,14 @@ extern void vulkan_forget_swapchain_images( struct vulkan_device *device );
 extern void vulkan_merge_render_passes( struct vulkan_device *device );
 extern void vulkan_forget_render_passes( struct vulkan_device *device );
 
+/* vulkan_queues.c */
+struct vulkan_instance;
+extern BOOL vulkan_is_copy_family( VkPhysicalDevice device, uint32_t index );
+extern void vulkan_offer_copy_family( struct vulkan_instance *instance );
+extern VkDeviceQueueCreateInfo *vulkan_get_host_queues( VkPhysicalDevice device, const VkDeviceCreateInfo *info, uint32_t *count );
+extern BOOL vulkan_translate_copy_family( struct vulkan_device *device );
+extern void vulkan_forget_copy_family( struct vulkan_device *device );
+
 extern int d3dkmt_object_get_fd( D3DKMT_HANDLE local );
 extern NTSTATUS d3dkmt_destroy_mutex( D3DKMT_HANDLE local );
 
