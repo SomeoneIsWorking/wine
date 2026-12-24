@@ -244,13 +244,52 @@ static char *build_relative_path( const char *base, const char *from, const char
     return ret;
 }
 
+#ifdef __ANDROID__
+
+/* An app that targets Android 10 or later may map its data files as code but not execute them,
+ * so the system's linker is executed instead and loads the program. */
+#define ANDROID_LINKER "/system/bin/linker64"
+
+static char **get_linker_argv( char **argv )
+{
+    int argc = 0;
+    char **ret;
+
+    while (argv[argc]) argc++;
+    if (!(ret = malloc( (argc + 2) * sizeof(*ret) ))) return NULL;
+    ret[0] = (char *)ANDROID_LINKER;
+    memcpy( ret + 1, argv, (argc + 1) * sizeof(*ret) );
+    return ret;
+}
+
+#endif
+
+static void exec_program( char **argv )
+{
+    execv( argv[0], argv );
+#ifdef __ANDROID__
+    if (errno == EACCES && (argv = get_linker_argv( argv ))) execv( argv[0], argv );
+#endif
+}
+
 /* build a path to a binary and exec it */
 static int build_path_and_exec( pid_t *pid, const char *dir, const char *name, char **argv )
 {
     int ret;
 
     argv[0] = build_path( dir, name );
+#ifdef __ANDROID__
+    /* Android's posix_spawn does not tell that the exec failed */
+    if (access( argv[0], X_OK )) ret = errno;
+    else if (!(*pid = fork()))
+    {
+        exec_program( argv );
+        _exit( 1 );
+    }
+    else ret = *pid == -1 ? errno : 0;
+#else
     ret = posix_spawn( pid, argv[0], NULL, NULL, argv, environ );
+#endif
     free( argv[0] );
     return ret;
 }
@@ -452,7 +491,7 @@ static void preloader_exec( char **argv )
     execv( argv[0], argv );
     free( argv[0] );
 #endif
-    execv( argv[1], argv + 1 );
+    exec_program( argv + 1 );
 }
 
 /* exec the appropriate wine loader for the specified machine */

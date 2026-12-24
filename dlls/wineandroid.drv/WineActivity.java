@@ -99,7 +99,7 @@ public class WineActivity extends Activity
         insets.setSystemBarsBehavior( WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE );
         request_refresh_rate( getIntent().getIntExtra( "refresh_rate", 0 ) );
 
-        new Thread( new Runnable() { public void run() { loadWine( null ); }} ).start();
+        new Thread( new Runnable() { public void run() { loadWine(); }} ).start();
     }
 
     /* the system keeps an app at 60 Hz until its window names a faster mode */
@@ -128,11 +128,40 @@ public class WineActivity extends Activity
         return new String[]{ Build.CPU_ABI };
     }
 
+    /* What an app that hosts Wine as part of itself decides; Wine's own package keeps these. */
+
+    /* the folder that holds the ABI folders and share/wine */
+    protected File engine_dir() { return getFilesDir(); }
+
+    protected File prefix_dir() { return new File( getFilesDir(), "prefix" ); }
+
+    /* the desktop's size, which is then scaled to the window */
+    protected String desktop_size( Rect window )
+    {
+        String size = getIntent().getStringExtra( "desktop_size" );
+        return size != null ? size : window.width() + "x" + window.height();
+    }
+
+    /* the first program, started with the environment set here once Wine's side of the activity is up */
+    protected String[] start_command( String loader, String desktop )
+    {
+        boolean script = new File( prefix_dir(), "drive_c/winestart.cmd" ).exists();
+        return new String[] { loader, "c:\\windows\\system32\\explorer.exe", "/desktop=" + desktop,
+                              script ? "c:\\winestart.cmd" : "c:\\windows\\system32\\wineconsole.exe" };
+    }
+
+    /* the first program is over; called on a thread of its own */
+    protected void command_ended( int status ) {}
+
+    /* Wine is starting, until the desktop is there */
+    protected void show_progress( int max, String message ) { createProgressDialog( max, message ); }
+    protected void hide_progress() { if (progress_dialog != null) progress_dialog.dismiss(); }
+
     private String get_wine_abi()
     {
         for (String abi : get_supported_abis())
         {
-            File server = new File( getFilesDir(), abi + "/bin/wineserver" );
+            File server = new File( engine_dir(), abi + "/bin/wineserver" );
             if (server.canExecute()) return abi;
         }
         Log.e( LOGTAG, "could not find a supported ABI" );
@@ -160,14 +189,14 @@ public class WineActivity extends Activity
         }
     }
 
-    private void loadWine( String cmdline )
+    private void loadWine()
     {
         copyAssetFiles();
 
         String wine_abi = get_wine_abi();
-        File libdir = new File( getFilesDir(), wine_abi + "/lib" );
+        File libdir = new File( engine_dir(), wine_abi + "/lib" );
         File dlldir = new File( libdir, "wine" );
-        File prefix = new File( getFilesDir(), "prefix" );
+        File prefix = prefix_dir();
         File loader = new File( dlldir, get_so_dir(wine_abi) + "/wine" );
         File log = null;
         String locale = Locale.getDefault().getLanguage() + "_" +
@@ -177,17 +206,11 @@ public class WineActivity extends Activity
         putenv( "LD_LIBRARY_PATH", libdir.toString() + ":" + getPackageResourcePath() + "!/lib/" + wine_abi + ":" + getApplicationInfo().nativeLibraryDir );
         putenv( "LC_ALL", locale );
         // Without Mono or Gecko in the build, a new prefix would stop on their install dialogs.
-        File share = new File( getFilesDir(), "share/wine" );
+        File share = new File( engine_dir(), "share/wine" );
         String missing = (new File( share, "mono" ).exists() ? "" : "mscoree,") +
                          (new File( share, "gecko" ).exists() ? "" : "mshtml,");
         if (!missing.isEmpty()) putenv( "WINEDLLOVERRIDES", missing.substring( 0, missing.length() - 1 ) + "=" );
         putenv( "LANG", locale );
-
-        if (cmdline == null)
-        {
-            if (new File( prefix, "drive_c/winestart.cmd" ).exists()) cmdline = "c:\\winestart.cmd";
-            else cmdline = "c:\\windows\\system32\\wineconsole.exe";
-        }
 
         String winedebug = readFileString( new File( prefix, "winedebug" ));
         if (winedebug == null) winedebug = readFileString( new File( getFilesDir(), "winedebug" ));
@@ -200,43 +223,39 @@ public class WineActivity extends Activity
             log.delete();
         }
 
-        createProgressDialog( 0, "Setting up the Windows environment..." );
+        show_progress( 0, "Setting up the Windows environment..." );
 
         for ( String lib : new String[] { "ntdll.so", "win32u.so", "wineandroid.so" } )
             System.load( dlldir.toString() + get_so_dir(wine_abi) + "/" + lib );
         prefix.mkdirs();
 
-        runWine( loader.toString(), cmdline, log );
+        runWine( loader.toString(), log );
     }
 
-    private final void runWine( String loader, String cmdline, File log )
+    private final void runWine( String loader, File log )
     {
         CountDownLatch latch = new CountDownLatch(1);
         // The desktop fills the window; an empty size would give explorer's 800x600 default.
-        android.graphics.Rect bounds = getWindowManager().getCurrentWindowMetrics().getBounds();
-        // The starting intent may ask for another size, which is then scaled to the window.
-        String size = getIntent().getStringExtra( "desktop_size" );
-        if (size == null) size = bounds.width() + "x" + bounds.height();
-        String[] cmd = { loader,
-                         "c:\\windows\\system32\\explorer.exe",
-                         "/desktop=shell," + size + ",android",
-                         cmdline };
+        String desktop = "shell," + desktop_size( getWindowManager().getCurrentWindowMetrics().getBounds() ) + ",android";
+        String[] cmd = start_command( loader, desktop );
 
         runOnUiThread( new Runnable() { public void run() {
             try { wine_init(); } finally { latch.countDown(); }
         }});
         try { latch.await(); } catch ( Exception e ) {}
 
+        int status = -1;
         try {
-            new ProcessBuilder(cmd)
+            status = new ProcessBuilder(cmd)
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(
                     log != null ? log : new File("/dev/null")
                 ))
-                .start();
-        } catch (IOException e) {
-            Log.e("WineError", "Failed to exec " + String.join(" ", cmd) + ": " + e);
+                .start().waitFor();
+        } catch (IOException | InterruptedException e) {
+            Log.e( LOGTAG, "Failed to run " + String.join(" ", cmd) + ": " + e);
         }
+        command_ended( status );
     }
 
     private void createProgressDialog( final int max, final String message )
@@ -377,7 +396,7 @@ public class WineActivity extends Activity
             if (!entry.getValue().equals( existing_files.remove( name ))) copy_files.add( name );
         }
 
-        createProgressDialog( copy_files.size(), "Extracting files..." );
+        show_progress( copy_files.size(), "Extracting files..." );
 
         for (String name : existing_files.keySet()) deleteAssetFile( name );
 
@@ -875,7 +894,7 @@ public class WineActivity extends Activity
         Log.i( LOGTAG, "create desktop view ");
         setContentView( top_view = new TopView( this ));
         top_view.setBackgroundColor( Color.BLACK );  // around a desktop of another shape
-        progress_dialog.dismiss();
+        hide_progress();
         wine_config_changed( getResources().getConfiguration().densityDpi );
     }
 
