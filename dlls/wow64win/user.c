@@ -1749,9 +1749,19 @@ NTSTATUS WINAPI wow64_NtUserCallHwndParam( UINT *args )
 
             params.flags = params32->flags;
             params.input = UlongToPtr( params32->input );
-            params.lparam = params32->lparam;
+            params.lparam = (LPARAM)UlongToPtr( params32->lparam );
             return NtUserCallHwndParam( hwnd, (UINT_PTR)&params, code );
         }
+
+    case NtUserCallHwndParam_ClientToScreen:
+    case NtUserCallHwndParam_ExposeWindowSurface:
+    case NtUserCallHwndParam_GetChildRect:
+    case NtUserCallHwndParam_GetPrivateData:
+    case NtUserCallHwndParam_GetWindowInfo:
+    case NtUserCallHwndParam_GetWindowThread:
+    case NtUserCallHwndParam_ScreenToClient:
+    case NtUserCallHwndParam_SetDialogInfo:
+        return NtUserCallHwndParam( hwnd, (UINT_PTR)UlongToPtr( param ), code );
 
     default:
         return NtUserCallHwndParam( hwnd, param, code );
@@ -1777,7 +1787,7 @@ NTSTATUS WINAPI wow64_NtUserCallNextHookEx( UINT *args )
     WPARAM wparam = get_ulong( &args );
     LPARAM lparam = get_ulong( &args );
 
-    return NtUserCallNextHookEx( hhook, code, wparam, lparam );
+    return NtUserCallNextHookEx( hhook, code, wparam, (LPARAM)UlongToPtr( lparam ));
 }
 
 NTSTATUS WINAPI wow64_NtUserCallNoParam( UINT *args )
@@ -1792,6 +1802,15 @@ NTSTATUS WINAPI wow64_NtUserCallOneParam( UINT *args )
     ULONG_PTR arg = get_ulong( &args );
     ULONG code = get_ulong( &args );
 
+    switch (code)
+    {
+    case NtUserCallOneParam_D3DKMTOpenAdapterFromGdiDisplayName:
+    case NtUserCallOneParam_GetAsyncKeyboardState:
+    case NtUserCallOneParam_GetPrimaryMonitorRect:
+    case NtUserGetDeskPattern:
+        arg = (ULONG_PTR)UlongToPtr( arg );
+        break;
+    }
     return NtUserCallOneParam( arg, code );
 }
 
@@ -1824,6 +1843,19 @@ NTSTATUS WINAPI wow64_NtUserCallTwoParam( UINT *args )
             if (info.fMask & MIM_STYLE)      info32->dwStyle = info.dwStyle;
             return TRUE;
         }
+
+    case NtUserCallTwoParam_AdjustWindowRect:
+        return NtUserCallTwoParam( (ULONG_PTR)UlongToPtr( arg1 ), (ULONG_PTR)UlongToPtr( arg2 ), code );
+
+    case NtUserAllocWinProc:
+    case NtUserCallTwoParam_GetDialogProc:
+    case NtUserCallTwoParam_GetVirtualScreenRect:
+    case NtUserCallTwoParam_MonitorFromRect:
+        return NtUserCallTwoParam( (ULONG_PTR)UlongToPtr( arg1 ), arg2, code );
+
+    case NtUserCallTwoParam_GetMonitorInfo:
+    case NtUserCallTwoParam_SetIMECompositionRect:
+        return NtUserCallTwoParam( arg1, (ULONG_PTR)UlongToPtr( arg2 ), code );
 
     default:
         return NtUserCallTwoParam( arg1, arg2, code );
@@ -3537,7 +3569,7 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
     case WM_CREATE:
         if (lparam)
         {
-            CREATESTRUCT32 *cs32 = (void *)lparam;
+            CREATESTRUCT32 *cs32 = UlongToPtr( lparam );
             CREATESTRUCTW cs;
 
             createstruct_32to64( cs32, &cs );
@@ -3558,7 +3590,7 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
 
     case WM_MDICREATE:
         {
-            MDICREATESTRUCT32 *cs32 = (void *)lparam;
+            MDICREATESTRUCT32 *cs32 = UlongToPtr( lparam );
             MDICREATESTRUCTW cs;
 
             cs.szClass = UlongToPtr( cs32->szClass );
@@ -3577,7 +3609,7 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
     case WM_WINDOWPOSCHANGING:
     case WM_WINDOWPOSCHANGED:
         {
-            WINDOWPOS32 *winpos32 = (void *)lparam;
+            WINDOWPOS32 *winpos32 = UlongToPtr( lparam );
             WINDOWPOS winpos;
 
             winpos_32to64( &winpos, winpos32 );
@@ -3589,7 +3621,7 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
     case WM_NCCALCSIZE:
         if (wparam)
         {
-            NCCALCSIZE_PARAMS32 *params32 = (void *)lparam;
+            NCCALCSIZE_PARAMS32 *params32 = UlongToPtr( lparam );
             NCCALCSIZE_PARAMS params;
             WINDOWPOS winpos;
 
@@ -3609,7 +3641,7 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
 
     case WM_COMPAREITEM:
         {
-            COMPAREITEMSTRUCT32 *cis32 = (void *)lparam;
+            COMPAREITEMSTRUCT32 *cis32 = UlongToPtr( lparam );
             COMPAREITEMSTRUCT cis;
 
             cis.CtlType    = cis32->CtlType;
@@ -3625,7 +3657,7 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
 
     case WM_DELETEITEM:
         {
-            DELETEITEMSTRUCT32 *dis32 = (void *)lparam;
+            DELETEITEMSTRUCT32 *dis32 = UlongToPtr( lparam );
             DELETEITEMSTRUCT dis;
 
             dis.CtlType  = dis32->CtlType;
@@ -3638,7 +3670,7 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
 
     case WM_MEASUREITEM:
         {
-            MEASUREITEMSTRUCT32 *mis32 = (void *)lparam;
+            MEASUREITEMSTRUCT32 *mis32 = UlongToPtr( lparam );
             MEASUREITEMSTRUCT mis;
 
             mis.CtlType    = mis32->CtlType;
@@ -3659,7 +3691,7 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
 
     case WM_DRAWITEM:
         {
-            DRAWITEMSTRUCT32 *dis32 = (void *)lparam;
+            DRAWITEMSTRUCT32 *dis32 = UlongToPtr( lparam );
             DRAWITEMSTRUCT dis;
 
             dis.CtlType       = dis32->CtlType;
@@ -3679,7 +3711,7 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
 
     case WM_COPYDATA:
         {
-            COPYDATASTRUCT32 *cds32 = (void *)lparam;
+            COPYDATASTRUCT32 *cds32 = UlongToPtr( lparam );
             COPYDATASTRUCT cds;
 
             cds.dwData = cds32->dwData;
@@ -3690,7 +3722,7 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
 
     case WM_HELP:
         {
-            HELPINFO32 *hi32 = (void *)lparam;
+            HELPINFO32 *hi32 = UlongToPtr( lparam );
             HELPINFO hi64;
 
             hi64.cbSize       = sizeof(hi64);
@@ -3705,7 +3737,7 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
     case WM_GETDLGCODE:
         if (lparam)
         {
-            MSG32 *msg32 = (MSG32 *)lparam;
+            MSG32 *msg32 = UlongToPtr( lparam );
             MSG msg64;
 
             return NtUserMessageCall( hwnd, msg, wparam, (LPARAM)msg_32to64( &msg64, msg32 ),
@@ -3715,7 +3747,7 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
 
     case WM_NEXTMENU:
         {
-            MDINEXTMENU32 *next32 = (void *)lparam;
+            MDINEXTMENU32 *next32 = UlongToPtr( lparam );
             MDINEXTMENU next;
 
             next.hmenuIn   = LongToHandle( next32->hmenuIn );
@@ -3732,13 +3764,13 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         {
             PAINTSTRUCT ps;
 
-            paintstruct_32to64( &ps, (PAINTSTRUCT32 *)lparam );
+            paintstruct_32to64( &ps, UlongToPtr( lparam ) );
             return NtUserMessageCall( hwnd, msg, wparam, (LPARAM)&ps, result_info, type, ansi );
         }
 
     case CB_GETCOMBOBOXINFO:
         {
-            COMBOBOXINFO32 *ci32 = (COMBOBOXINFO32 *)lparam;
+            COMBOBOXINFO32 *ci32 = UlongToPtr( lparam );
             COMBOBOXINFO ci;
 
             ci.cbSize      = ci32->cbSize;
@@ -3758,6 +3790,63 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
             ci32->hwndList    = HandleToLong( ci.hwndList );
             return ret;
         }
+
+    case CB_GETEDITSEL:
+    case EM_GETSEL:
+    case SBM_GETRANGE:
+        return NtUserMessageCall( hwnd, msg, (WPARAM)UlongToPtr( wparam ), (LPARAM)UlongToPtr( lparam ),
+                                  result_info, type, ansi );
+
+    case WM_DEVICECHANGE:
+        if (wparam & 0x8000) lparam = (LPARAM)UlongToPtr( lparam );
+        return NtUserMessageCall( hwnd, msg, wparam, lparam, result_info, type, ansi );
+
+    case CB_ADDSTRING:
+    case CB_DIR:
+    case CB_FINDSTRING:
+    case CB_FINDSTRINGEXACT:
+    case CB_GETDROPPEDCONTROLRECT:
+    case CB_GETLBTEXT:
+    case CB_INSERTSTRING:
+    case CB_SELECTSTRING:
+    case EM_GETLINE:
+    case EM_GETRECT:
+    case EM_REPLACESEL:
+    case EM_SETRECT:
+    case EM_SETRECTNP:
+    case EM_SETTABSTOPS:
+    case LB_ADDFILE:
+    case LB_ADDSTRING:
+    case LB_DIR:
+    case LB_FINDSTRING:
+    case LB_FINDSTRINGEXACT:
+    case LB_GETITEMRECT:
+    case LB_GETSELITEMS:
+    case LB_GETTEXT:
+    case LB_INSERTSTRING:
+    case LB_SELECTSTRING:
+    case LB_SETTABSTOPS:
+    case SBM_GETSCROLLBARINFO:
+    case SBM_GETSCROLLINFO:
+    case SBM_SETSCROLLINFO:
+    case WM_ASKCBFORMATNAME:
+    case WM_DEVMODECHANGE:
+    case WM_DRAGLOOP:
+    case WM_DRAGMOVE:
+    case WM_DRAGSELECT:
+    case WM_DROPOBJECT:
+    case WM_GETMINMAXINFO:
+    case WM_GETTEXT:
+    case WM_MDIGETACTIVE:
+    case WM_MOVING:
+    case WM_QUERYDROPOBJECT:
+    case WM_SETTEXT:
+    case WM_SIZING:
+    case WM_STYLECHANGED:
+    case WM_STYLECHANGING:
+    case WM_WININICHANGE:
+        /* same layout, only the pointer needs converting */
+        return NtUserMessageCall( hwnd, msg, wparam, (LPARAM)UlongToPtr( lparam ), result_info, type, ansi );
 
     default:
         return NtUserMessageCall( hwnd, msg, wparam, lparam, result_info, type, ansi );
@@ -4764,7 +4853,7 @@ NTSTATUS WINAPI wow64_NtUserSetWindowLong( UINT *args )
     {
     case GWLP_HINSTANCE:
     case GWLP_WNDPROC:
-        return NtUserSetWindowLongPtr( hwnd, offset, (ULONG)newval, ansi );
+        return NtUserSetWindowLongPtr( hwnd, offset, (LONG_PTR)UlongToPtr( newval ), ansi );
     }
 
     return NtUserSetWindowLong( hwnd, offset, newval, ansi );

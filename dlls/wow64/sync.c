@@ -1683,7 +1683,7 @@ static BOOL filter_out_state_change( HANDLE handle, DBGUI_WAIT_STATE_CHANGE *sta
     switch (state->NewState)
     {
     case DbgLoadDllStateChange:
-        filter_out = ((ULONG64)state->StateInfo.LoadDll.BaseOfDll >> 32) != 0;
+        filter_out = !wine_is_wow64_address( (ULONG_PTR)state->StateInfo.LoadDll.BaseOfDll );
         if (!filter_out)
         {
             USHORT machine;
@@ -1691,7 +1691,7 @@ static BOOL filter_out_state_change( HANDLE handle, DBGUI_WAIT_STATE_CHANGE *sta
         }
         break;
     case DbgUnloadDllStateChange:
-        filter_out = ((ULONG_PTR)state->StateInfo.UnloadDll.BaseAddress >> 32) != 0;
+        filter_out = !wine_is_wow64_address( (ULONG_PTR)state->StateInfo.UnloadDll.BaseAddress );
         break;
     default:
         filter_out = FALSE;

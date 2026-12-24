@@ -1225,7 +1225,7 @@ static VkResult win32u_vkMapMemory2KHR( VkDevice client_device, const VkMemoryMa
     }
 
 #ifdef _WIN64
-    if (NtCurrentTeb()->WowTebOffset && res == VK_SUCCESS && (UINT_PTR)*data >> 32)
+    if (NtCurrentTeb()->WowTebOffset && res == VK_SUCCESS && !wine_is_wow64_address( (UINT_PTR)*data ))
     {
         FIXME( "returned mapping %p does not fit 32-bit pointer\n", *data );
         device->p_vkUnmapMemory( device->host.device, memory->obj.host.device_memory );

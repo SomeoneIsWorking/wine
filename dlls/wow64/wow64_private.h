@@ -81,6 +81,12 @@ static inline ULONG get_ulong( UINT **args ) { return *(*args)++; }
 static inline HANDLE get_handle( UINT **args ) { return LongToHandle( *(*args)++ ); }
 static inline void *get_ptr( UINT **args ) { return ULongToPtr( *(*args)++ ); }
 
+/* any address in the 32-bit address space, even one that ULongToPtr doesn't take for a pointer */
+static inline void *get_user_address( const void *ptr )
+{
+    return (char *)ULongToPtr( 0x10000 ) + (LONG_PTR)PtrToUlong( ptr ) - 0x10000;
+}
+
 static inline ULONG64 get_ulong64( UINT **args )
 {
     ULONG64 ret;

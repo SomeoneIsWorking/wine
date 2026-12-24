@@ -1729,6 +1729,7 @@ DECL_HANDLER(map_image_view)
 {
     struct mapping *mapping;
     struct memory_view *view;
+    client_ptr_t image_base;
 
     if (!is_valid_view_addr( current->process, req->base, req->size ))
     {
@@ -1765,7 +1766,10 @@ DECL_HANDLER(map_image_view)
                 current->process->machine = req->machine;
         }
 
-        if (view->base != (mapping->image.map_addr ? mapping->image.map_addr : mapping->image.base) + req->offset)
+        image_base = (mapping->image.map_addr ? mapping->image.map_addr : mapping->image.base) + req->offset;
+        /* the 32-bit address space may start at a multiple of 4GB */
+        if (is_machine_64bit( mapping->image.machine ) ? view->base != image_base
+                                                       : (unsigned int)view->base != (unsigned int)image_base)
             set_error( STATUS_IMAGE_NOT_AT_BASE );
         if (req->machine != current->process->machine)
         {

@@ -73,5 +73,6 @@ struct dnd_query_exited_params
 
 static inline void *param_ptr(UINT64 param)
 {
+    if (NtCurrentTeb()->WowTebOffset) return ULongToPtr( param );
     return (void *)(UINT_PTR)param;
 }

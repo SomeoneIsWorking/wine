@@ -1496,7 +1496,7 @@ C_ASSERT( sizeof(KUSER_SHARED_DATA) == 0xaa0 );
  * entitlement) can build with WINE_HIGH_USER_SHARED_DATA to move it; only 64-bit
  * programs that don't hardcode the address will work. arm64 macOS also refuses
  * mappings between 4GB and 0x7000000000, so use an address above 1TB. */
-#ifdef WINE_HIGH_USER_SHARED_DATA
+#if defined(WINE_HIGH_USER_SHARED_DATA) && defined(_WIN64)
 #define MM_SHARED_USER_DATA_VA 0x1007ffe0000
 #else
 #define MM_SHARED_USER_DATA_VA 0x7ffe0000

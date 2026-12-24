@@ -284,6 +284,30 @@ typedef unsigned short UHALF_PTR, *PUHALF_PTR;
 
 #endif /* defined(_WIN64) || defined(_WIN32) */
 
+/* Hosts that cannot map below 4GB can build with WINE_WOW64_BASE, a multiple of 4GB: the 32-bit address
+ * space is then at that address, so PtrToUlong needs no change, and code that handles 32-bit pointers in a
+ * 64-bit process adds it back here. The first and last 64K are never pointers, but atoms, ids and -1. */
+#if defined(_WIN64) && defined(WINE_WOW64_BASE) && (defined(WINE_UNIX_LIB) || defined(WINE_WOW64_THUNKS))
+static inline void *wine_wow64_ptr( unsigned int ul )
+{
+    if (ul < 0x10000 || ul >= 0xffff0000) return (void *)(ULONG_PTR)ul;
+    return (void *)(WINE_WOW64_BASE + (ULONG_PTR)ul);
+}
+#undef ULongToPtr
+#define ULongToPtr(ul)          wine_wow64_ptr(ul)
+#endif
+
+#if defined(_WIN64) && defined(__WINESRC__)
+/* whether an address is in the 32-bit address space */
+static inline int wine_is_wow64_address( ULONG_PTR addr )
+{
+#ifdef WINE_WOW64_BASE
+    addr -= WINE_WOW64_BASE;
+#endif
+    return !(addr >> 32);
+}
+#endif
+
 #define HandleToUlong(h)        HandleToULong(h)
 #define UlongToHandle(ul)       ULongToHandle(ul)
 #define UintToPtr(ui)           UIntToPtr(ui)

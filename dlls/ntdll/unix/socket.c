@@ -96,7 +96,11 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(winsock);
 
-#define u64_to_user_ptr(u) ((void *)(uintptr_t)(u))
+/* 32-bit clients store their own zero-extended addresses */
+static void *u64_to_user_ptr( ULONGLONG ptr )
+{
+    return ptr >> 32 ? (void *)(uintptr_t)ptr : ULongToPtr( ptr );
+}
 
 union unix_sockaddr
 {

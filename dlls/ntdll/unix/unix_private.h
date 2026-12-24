@@ -55,8 +55,15 @@ extern ULONG cpu_count;
 
 static const BOOL is_win64 = (sizeof(void *) > sizeof(int));
 
-static const ULONG_PTR limit_2g = (ULONG_PTR)1 << 31;
-static const ULONG_PTR limit_4g = (ULONG_PTR)((ULONGLONG)1 << 32);
+#if !defined(_WIN64) || !defined(WINE_WOW64_BASE)
+#undef WINE_WOW64_BASE
+#define WINE_WOW64_BASE 0
+#endif
+
+static const ULONG_PTR size_4g = (ULONG_PTR)((ULONGLONG)1 << 32);
+static const ULONG_PTR wow64_base = WINE_WOW64_BASE;  /* start of the 32-bit address space */
+static const ULONG_PTR limit_2g = WINE_WOW64_BASE + ((ULONG_PTR)1 << 31);
+static const ULONG_PTR limit_4g = WINE_WOW64_BASE + (ULONG_PTR)((ULONGLONG)1 << 32);
 
 static inline BOOL is_machine_64bit( WORD machine )
 {
@@ -570,8 +577,10 @@ static inline client_ptr_t iosb_client_ptr( IO_STATUS_BLOCK *io )
 static inline ULONG_PTR get_zero_bits_limit( ULONG_PTR zero_bits )
 {
     unsigned int shift;
+    ULONG_PTR base = is_wow64() ? wow64_base : 0;
 
     if (zero_bits == 0) return 0;
+    if (base && zero_bits > base) zero_bits -= base;
 
     if (zero_bits < 32) shift = 32 + zero_bits;
     else
@@ -586,7 +595,8 @@ static inline ULONG_PTR get_zero_bits_limit( ULONG_PTR zero_bits )
         if (zero_bits >> 2) { shift -= 2; zero_bits >>= 2; }
         if (zero_bits >> 1) { shift -= 1; }
     }
-    return (~(UINT64)0) >> shift;
+    if (shift < 32) base = 0;
+    return base + ((~(UINT64)0) >> shift);
 }
 
 

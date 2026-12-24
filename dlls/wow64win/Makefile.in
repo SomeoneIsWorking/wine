@@ -1,6 +1,7 @@
 MODULE    = wow64win.dll
 IMPORTS   = wow64 win32u ntdll
 ENABLE_ARCHS = aarch64 x86_64
+EXTRADEFS = -DWINE_WOW64_THUNKS
 
 EXTRADLLFLAGS = -nodefaultlibs
 

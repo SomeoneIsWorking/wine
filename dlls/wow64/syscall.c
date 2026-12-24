@@ -1007,7 +1007,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
     if (!current_machine) current_machine = native_machine;
     args_alignment = (current_machine == IMAGE_FILE_MACHINE_I386) ? sizeof(ULONG) : sizeof(ULONG64);
     NtQuerySystemInformation( SystemEmulationBasicInformation, &info, sizeof(info), NULL );
-    highest_user_address = (ULONG_PTR)info.HighestUserAddress;
+    highest_user_address = PtrToUlong( info.HighestUserAddress );
     default_zero_bits = (ULONG_PTR)info.HighestUserAddress | 0x7fffffff;
     NtQueryInformationProcess( GetCurrentProcess(), ProcessWow64Information, &peb32, sizeof(peb32), NULL );
     wow64info = (WOW64INFO *)(peb32 + 1);
@@ -1660,7 +1660,7 @@ NTSTATUS WINAPI Wow64RaiseException( int code, EXCEPTION_RECORD *rec )
         ctx32.i386.ContextFlags = CONTEXT_I386_ALL;
         pBTCpuGetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx32.i386 );
         if (code == -1) break;
-        int_rec.ExceptionAddress = (void *)(ULONG_PTR)ctx32.i386.Eip;
+        int_rec.ExceptionAddress = ULongToPtr( ctx32.i386.Eip );
         switch (code)
         {
         case 0x00:  /* division by zero */
@@ -1673,7 +1673,7 @@ NTSTATUS WINAPI Wow64RaiseException( int code, EXCEPTION_RECORD *rec )
             break;
         case 0x03:  /* breakpoint */
             int_rec.ExceptionCode = EXCEPTION_BREAKPOINT;
-            int_rec.ExceptionAddress = (void *)(ULONG_PTR)(ctx32.i386.Eip - 1);
+            int_rec.ExceptionAddress = ULongToPtr( ctx32.i386.Eip - 1 );
             int_rec.NumberParameters = 1;
             break;
         case 0x04:  /* overflow */
@@ -1705,13 +1705,13 @@ NTSTATUS WINAPI Wow64RaiseException( int code, EXCEPTION_RECORD *rec )
             ctx32.i386.Eip += 3;
             pBTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx32.i386 );
             int_rec.ExceptionCode    = EXCEPTION_BREAKPOINT;
-            int_rec.ExceptionAddress = (void *)(ULONG_PTR)ctx32.i386.Eip;
+            int_rec.ExceptionAddress = ULongToPtr( ctx32.i386.Eip );
             int_rec.NumberParameters = 1;
             int_rec.ExceptionInformation[0] = ctx32.i386.Eax;
             break;
         default:
             int_rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
-            int_rec.ExceptionAddress = (void *)(ULONG_PTR)ctx32.i386.Eip;
+            int_rec.ExceptionAddress = ULongToPtr( ctx32.i386.Eip );
             int_rec.NumberParameters = 2;
             int_rec.ExceptionInformation[1] = 0xffffffff;
             break;

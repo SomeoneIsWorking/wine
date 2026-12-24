@@ -177,8 +177,8 @@ static const UINT_PTR host_page_mask = 0xfff;
 
 /* Note: these are Windows limits, you cannot change them. */
 static void *dos_space_start     = (void *)0x10000;         /* start of available DOS space (between 0 and 64K) */
-#ifdef WINE_HIGH_USER_SHARED_DATA
-static void *address_space_start = (void *)0x7000000000;  /* arm64 macOS reserves 4GB-0x7000000000 */
+#if WINE_WOW64_BASE
+static void *address_space_start = (void *)(WINE_WOW64_BASE + 0x10000);  /* arm64 macOS reserves 4GB-0x7000000000 */
 #else
 static void *address_space_start = (void *)0x10000;
 #endif
@@ -268,9 +268,9 @@ struct alloc_range
 };
 
 #ifdef _WIN64
-#ifdef WINE_HIGH_USER_SHARED_DATA
-/* nothing can be mapped below address_space_start: start empty there and grow up */
-static struct alloc_range low_range  = { (void *)0x7000000000, (void *)0x7000000000 };
+#if WINE_WOW64_BASE
+/* nothing can be mapped below address_space_start */
+static struct alloc_range low_range  = { (void *)(WINE_WOW64_BASE + 0x10000), (void *)(WINE_WOW64_BASE + 0x100000000) };
 #else
 static struct alloc_range low_range  = { (void *)0x10000, (void *)0x200000000 };
 #endif
@@ -648,7 +648,7 @@ static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
 static void reserve_area( void *addr, void *end )
 {
     /* use a larger alignment for 64-bit space, we don't need to reserve every single block */
-    size_t align_mask = ((ULONGLONG)(UINT_PTR)addr >> 32) ? 0xffffff : granularity_mask;
+    size_t align_mask = ((ULONGLONG)((UINT_PTR)addr - wow64_base) >> 32) ? 0xffffff : granularity_mask;
 #ifdef __APPLE__
     mach_vm_address_t address = (mach_vm_address_t)addr;
     mach_vm_address_t end_address = (mach_vm_address_t)end;
@@ -2180,7 +2180,7 @@ static void *alloc_reserved_area( void *limit_low, void *limit_high, size_t size
                                   int unix_prot, size_t align_mask )
 {
 #ifdef _WIN64
-    const size_t reserve_size = limit_4g;
+    const size_t reserve_size = size_4g;
     void *ret;
     unsigned int area;
 
@@ -3604,6 +3604,7 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
             break;
         }
     }
+    if (base && base < size_4g && !is_machine_64bit( image_info->machine )) base += wow64_base;
     if (base && (ULONG_PTR)base == base)
     {
         status = map_view( view_ret, wine_server_get_ptr( base ), size,
@@ -3613,7 +3614,7 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
 
     /* then some appropriate address range */
 
-    if (image_info->base < limit_4g)
+    if (image_info->base < size_4g)
     {
         ULONG_PTR end = min( limit_4g - 1, get_wow_user_space_limit() );
         if (limit_low < end && end < limit_high)
@@ -3902,7 +3903,7 @@ void virtual_init(void)
     }
 
     if (high_range.start > host_addr_space_limit)
-        high_range.start = high_range.end = ROUND_ADDR( host_addr_space_limit, limit_4g - 1 );
+        high_range.start = high_range.end = ROUND_ADDR( host_addr_space_limit, size_4g - 1 );
 
 #ifdef _WIN64
     pages_vprot_size = ((size_t)host_addr_space_limit >> page_shift >> pages_vprot_shift) + 1;
@@ -4125,7 +4126,9 @@ NTSTATUS virtual_relocate_module( void *module )
         image_base = ((const IMAGE_NT_HEADERS32 *)nt)->OptionalHeader.ImageBase;
 
 
-    if (!(delta = (ULONG_PTR)module - image_base)) return STATUS_SUCCESS;
+    delta = (ULONG_PTR)module - image_base;
+    if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) delta = (INT)delta;
+    if (!delta) return STATUS_SUCCESS;
 
     if (nt->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED)
     {
@@ -4259,7 +4262,7 @@ static void set_large_address_space(void)
         /* reserve the DOS area, and make it accessible (except the low 64K)
          * to hide bugs in broken apps like Excel 2003 */
         char *end, *start = address_space_start;  /* low 64K */
-        address_space_start = (void *)0x110000;
+        address_space_start = (void *)(wow64_base + 0x110000);
         end = min( address_space_start, main_module );
         if (end > start) map_fixed_area( start, end - start, PROT_READ | PROT_WRITE );
     }
@@ -4270,12 +4273,12 @@ static void set_large_address_space(void)
         {
             user_space_wow_limit = limit_4g - 1;
             /* block a bit of top memory: some apps break if the entire high 2G is available */
-            set_mem_area_state( (void *)0xfffe0000, 0x20000, AREA_BLOCKED );
+            set_mem_area_state( (void *)(wow64_base + 0xfffe0000), 0x20000, AREA_BLOCKED );
         }
         else
         {
             user_space_wow_limit = limit_2g - 1;
-            set_mem_area_state( (void *)0x7fff0000, 0x10000, AREA_BLOCKED );
+            set_mem_area_state( (void *)(wow64_base + 0x7fff0000), 0x10000, AREA_BLOCKED );
         }
     }
     else if (!(main_image_info.ImageCharacteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE))
@@ -4329,7 +4332,7 @@ static void randomize_address_space(void)
         if (!(main_image_info.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA)) break;
         /* fall through */
     case PROCESS_CREATION_MITIGATION_POLICY_HIGH_ENTROPY_ASLR_ALWAYS_ON:
-        if (is_machine_64bit( main_image_info.Machine )) offset = limit_4g + ((ULONG_PTR)random[0] << 8);
+        if (is_machine_64bit( main_image_info.Machine )) offset = size_4g + ((ULONG_PTR)random[0] << 8);
         break;
     case PROCESS_CREATION_MITIGATION_POLICY_HIGH_ENTROPY_ASLR_ALWAYS_OFF:
         break;
@@ -4795,6 +4798,23 @@ void virtual_map_user_shared_data(void)
         ERR( "failed to remap the process USD: %d\n", res );
         exit(1);
     }
+#if WINE_WOW64_BASE
+    if (is_wow64())  /* 32-bit code expects it at the usual address */
+    {
+        void *ptr = (void *)(wow64_base + 0x7ffe0000);
+        struct file_view *view;
+        sigset_t sigset;
+
+        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+        status = map_view( &view, ptr, page_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+        if (status || ptr != mmap( ptr, page_size, PROT_READ, MAP_SHARED|MAP_FIXED, fd, 0 ))
+        {
+            ERR( "failed to map the 32-bit USD: %08x\n", status );
+            exit(1);
+        }
+    }
+#endif
     if (needs_close) close( fd );
     NtClose( section );
 }
@@ -6730,7 +6750,7 @@ NTSTATUS WINAPI NtMapViewOfSection( HANDLE handle, HANDLE process, PVOID *addr_p
     /* If both addr_ptr and zero_bits are passed, they have match */
     if (zero_bits && zero_bits < 32 && ((UINT_PTR)*addr_ptr >> (32 - zero_bits)))
         return STATUS_INVALID_PARAMETER_4;
-    if (zero_bits >= 32 && ((UINT_PTR)*addr_ptr & ~zero_bits))
+    if (zero_bits >= 32 && (((UINT_PTR)*addr_ptr & ~zero_bits) & ~wow64_base))
         return STATUS_INVALID_PARAMETER_4;
 
     if (!is_win64 && !is_wow64())
