@@ -3525,6 +3525,9 @@ static void vulkan_init_once(void)
     LOAD_FUNCPTR( vkGetInstanceProcAddr );
 #undef LOAD_FUNCPTR
 
+#ifdef __ANDROID__
+    vulkan_layer_chain( &p_vkGetInstanceProcAddr, &p_vkGetDeviceProcAddr );
+#endif
     driver_funcs = &lazydrv_funcs;
     vulkan_funcs.p_vkGetInstanceProcAddr = p_vkGetInstanceProcAddr;
     vulkan_funcs.p_vkGetDeviceProcAddr = p_vkGetDeviceProcAddr;
