@@ -150,7 +150,12 @@ public class WineActivity extends Activity
                               script ? "c:\\winestart.cmd" : "c:\\windows\\system32\\wineconsole.exe" };
     }
 
-    /* the first program is over; called on a thread of its own */
+    /* where the first program's output goes when no log is asked for */
+    protected File command_output() { return new File( "/dev/null" ); }
+
+    /* the first program runs; called on a thread of its own, as command_ended is */
+    protected void command_started( Process process ) {}
+
     protected void command_ended( int status ) {}
 
     /* Wine is starting, until the desktop is there */
@@ -246,12 +251,14 @@ public class WineActivity extends Activity
 
         int status = -1;
         try {
-            status = new ProcessBuilder(cmd)
+            Process process = new ProcessBuilder(cmd)
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(
-                    log != null ? log : new File("/dev/null")
+                    log != null ? log : command_output()
                 ))
-                .start().waitFor();
+                .start();
+            command_started( process );
+            status = process.waitFor();
         } catch (IOException | InterruptedException e) {
             Log.e( LOGTAG, "Failed to run " + String.join(" ", cmd) + ": " + e);
         }
