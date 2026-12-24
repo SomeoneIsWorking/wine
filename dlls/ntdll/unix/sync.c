@@ -2392,6 +2392,34 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
 }
 
 
+#ifdef __ANDROID__
+/* A thread that polls, by Sleep(0) or by looking for messages, keeps a whole core busy where no other
+ * thread wants it. On a handheld the GPU loses the power and heat that core takes, so a thread that has
+ * done little but poll for a while sleeps briefly. Returns whether it slept. */
+static BOOL rest_polling_thread(void)
+{
+    static const ULONGLONG turn = 50 * 1000;       /* longest time between two polls of one stretch, ns */
+    static const ULONGLONG patience = 300 * 1000;  /* polling this long before the first rest, ns */
+    static const struct timespec rest = { 0, 100 * 1000 };
+    static __thread ULONGLONG first, last;
+    struct timespec ts;
+    ULONGLONG now;
+    BOOL rests;
+
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    now = ts.tv_sec * (ULONGLONG)1000000000 + ts.tv_nsec;
+    if (now - last > turn) first = now;
+    if ((rests = now - first > patience))
+    {
+        nanosleep( &rest, NULL );
+        clock_gettime( CLOCK_MONOTONIC, &ts );
+        now = ts.tv_sec * (ULONGLONG)1000000000 + ts.tv_nsec;
+    }
+    last = now;
+    return rests;
+}
+#endif
+
 /******************************************************************
  *		NtYieldExecution (NTDLL.@)
  */
@@ -2401,7 +2429,12 @@ NTSTATUS WINAPI NtYieldExecution(void)
 #ifdef RUSAGE_THREAD
     struct rusage u1, u2;
     int ret;
+#endif
 
+#ifdef __ANDROID__
+    if (rest_polling_thread()) return STATUS_SUCCESS;
+#endif
+#ifdef RUSAGE_THREAD
     ret = getrusage( RUSAGE_THREAD, &u1 );
 #endif
     sched_yield();
