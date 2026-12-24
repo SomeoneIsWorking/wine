@@ -1517,6 +1517,32 @@ static struct hlsl_block *make_block(struct hlsl_ctx *ctx, struct hlsl_ir_node *
     return block;
 }
 
+static struct hlsl_block *make_stateblock_constant_block(struct hlsl_ctx *ctx,
+        const char *name, const struct vkd3d_shader_location *loc)
+{
+    struct hlsl_ir_node *constant;
+
+    if (!(constant = hlsl_new_stateblock_constant(ctx, name, loc)))
+        return NULL;
+    return make_block(ctx, constant);
+}
+
+/* Lower-case "linear" and "point" are interpolation modifiers, but name filters in a state block. */
+static struct hlsl_block *make_modifier_constant_block(struct hlsl_ctx *ctx,
+        const char *name, const struct vkd3d_shader_location *loc)
+{
+    struct hlsl_block *block;
+
+    if (ctx->in_state_block)
+        return make_stateblock_constant_block(ctx, name, loc);
+
+    hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_INVALID_SYNTAX,
+            "Modifier \"%s\" is not an expression.", name);
+    if ((block = make_empty_block(ctx)))
+        block->value = ctx->error_instr;
+    return block;
+}
+
 static bool expr_compatible_data_types(struct hlsl_type *t1, struct hlsl_type *t2)
 {
     /* Scalar vars can be converted to pretty much everything */
@@ -9656,13 +9682,9 @@ primary_expr:
         {
             if (ctx->in_state_block)
             {
-                struct hlsl_ir_node *constant;
-
-                if (!(constant = hlsl_new_stateblock_constant(ctx, $1, &@1)))
-                    YYABORT;
+                $$ = make_stateblock_constant_block(ctx, $1, &@1);
                 vkd3d_free($1);
-
-                if (!($$ = make_block(ctx, constant)))
+                if (!$$)
                     YYABORT;
             }
             else
@@ -9674,6 +9696,16 @@ primary_expr:
                     YYABORT;
                 $$->value = ctx->error_instr;
             }
+        }
+    | KW_LINEAR
+        {
+            if (!($$ = make_modifier_constant_block(ctx, "linear", &@1)))
+                YYABORT;
+        }
+    | KW_POINT
+        {
+            if (!($$ = make_modifier_constant_block(ctx, "point", &@1)))
+                YYABORT;
         }
 
 postfix_expr:
