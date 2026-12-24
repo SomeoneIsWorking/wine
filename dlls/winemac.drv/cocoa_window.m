@@ -75,6 +75,7 @@ typedef uint32_t CAContextID;
 @interface CAContext : NSObject
 
 + (id) contextWithCGSConnection:(CGSConnectionID)connection options:(NSDictionary*)options;
++ (instancetype) remoteContextWithOptions:(NSDictionary*)options;
 @property(readonly) CAContextID contextId;
 @property(retain) CALayer* layer;
 
@@ -3446,10 +3447,8 @@ void macdrv_set_cocoa_window_frame(WineWindow *window, const CGRect* new_frame)
  *
  * Show a full-screen window as an ordinary titled one of the game's size (see present_window).
  */
-void macdrv_set_cocoa_window_presented(macdrv_window w, int presented, CGSize size, CGRect picture)
+void macdrv_set_cocoa_window_presented(WineWindow *window, int presented, CGSize size, CGRect picture)
 {
-    WineWindow* window = (WineWindow*)w;
-
     OnMainThread(^{
         [window setPresented:presented != 0 size:NSSizeFromCGSize(size) picture:NSRectFromCGRect(picture)];
     });
@@ -3700,10 +3699,8 @@ void macdrv_dispose_view(WineContentView *view)
  * Where a view appears in its window, in points from the content's top-left, after any scaling
  * of the content view's bounds.
  */
-void macdrv_get_view_shown_rect(macdrv_view v, CGRect* out_rect)
+void macdrv_get_view_shown_rect(WineContentView *view, CGRect* out_rect)
 {
-    NSView* view = (NSView*)v;
-
     OnMainThread(^{
         NSView* content = [[view window] contentView];
         NSRect rect = content ? [view convertRect:[view bounds] toView:nil] : NSZeroRect;
@@ -4214,12 +4211,6 @@ void macdrv_clear_ime_text(void)
  *   WINEMAC_EMBED_STATS=1 every second, Metal drawables presented, shown, and present-to-glass
  *                         p50/p95 (CAMetalLayer only, e.g. DXMT)
  * Output goes to stderr as "wine-embed: ...". */
-@interface CAContext : NSObject
-+ (instancetype) remoteContextWithOptions:(NSDictionary*)options;
-@property (readonly) uint32_t contextId;
-@property (retain) CALayer *layer;
-@end
-
 static const char *embed_test_mode(void)
 {
     static const char *mode;
@@ -4577,17 +4568,12 @@ static NSRect embed_wine_content_rect(WineWindow *window)
 static void embed_post_focus(BOOL focus)
 {
     WineWindow *window = embed_key_window();
-    macdrv_event *event;
 
     if (!window) return;
     if (focus)
         [[WineApplicationController sharedController] windowGotFocus:window];
     else
-    {
-        event = macdrv_create_event(WINDOW_LOST_FOCUS, window);
-        [window.queue postEvent:event];
-        macdrv_release_event(event);
-    }
+        macdrv_window_lost_focus(window.hwnd);
 }
 
 static unsigned long embed_now_ms(void)
@@ -4644,27 +4630,18 @@ static void embed_handle_message(NSDictionary *msg)
         else if (!CGPointEqualToPoint(pt, embed_cursor))
         {
             embed_cursor = pt;
-            event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, window);
-            event->mouse_moved.x = pt.x;
-            event->mouse_moved.y = pt.y;
-            event->mouse_moved.drag = buttons != 0;
-            event->mouse_moved.time_ms = embed_now_ms();
-            [window.queue postEvent:event];
-            macdrv_release_event(event);
+            macdrv_send_mouse_input(window.hwnd, MOUSEEVENTF_ABSOLUTE, pt.x, pt.y, 0, embed_now_ms(), NULL);
         }
         for (b = 0; b < 3; b++)
         {
             /* openSU: left 1, right 2, middle 4; Cocoa button numbers 0, 1, 2 */
             if (((buttons ^ embed_buttons) >> b) & 1)
             {
-                event = macdrv_create_event(MOUSE_BUTTON, window);
-                event->mouse_button.button = b;
-                event->mouse_button.pressed = (buttons >> b) & 1;
-                event->mouse_button.x = pt.x;
-                event->mouse_button.y = pt.y;
-                event->mouse_button.time_ms = embed_now_ms();
-                [window.queue postEvent:event];
-                macdrv_release_event(event);
+                UINT down[] = { MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_MIDDLEDOWN };
+                UINT up[] = { MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP };
+
+                macdrv_send_mouse_input(window.hwnd, MOUSEEVENTF_ABSOLUTE | ((buttons >> b) & 1 ? down[b] : up[b]),
+                                        pt.x, pt.y, 0, embed_now_ms(), NULL);
             }
         }
         embed_buttons = buttons;
@@ -4687,14 +4664,12 @@ static void embed_handle_message(NSDictionary *msg)
             if (x > 0 && x < 120) x = 120; else if (x < 0 && x > -120) x = -120;
             if (y > 0 && y < 120) y = 120; else if (y < 0 && y > -120) y = -120;
         }
-        event = macdrv_create_event(MOUSE_SCROLL, window);
-        event->mouse_scroll.x_scroll = x;
-        event->mouse_scroll.y_scroll = y;
-        event->mouse_scroll.x = embed_cursor.x;
-        event->mouse_scroll.y = embed_cursor.y;
-        event->mouse_scroll.time_ms = embed_now_ms();
-        [window.queue postEvent:event];
-        macdrv_release_event(event);
+        if ((int)y)
+            macdrv_send_mouse_input(window.hwnd, MOUSEEVENTF_WHEEL | MOUSEEVENTF_ABSOLUTE,
+                                    embed_cursor.x, embed_cursor.y, (int)y, embed_now_ms(), NULL);
+        if ((int)x)
+            macdrv_send_mouse_input(window.hwnd, MOUSEEVENTF_HWHEEL | MOUSEEVENTF_ABSOLUTE,
+                                    embed_cursor.x, embed_cursor.y, (int)x, embed_now_ms(), NULL);
     }
     else if ([(d = msg[@"relative"]) isKindOfClass:[NSDictionary class]])
     {
@@ -4721,13 +4696,7 @@ static void embed_handle_message(NSDictionary *msg)
             embed_cursor.x = MIN(MAX(embed_cursor.x, CGRectGetMinX(embed_clip)), CGRectGetMaxX(embed_clip) - 1);
             embed_cursor.y = MIN(MAX(embed_cursor.y, CGRectGetMinY(embed_clip)), CGRectGetMaxY(embed_clip) - 1);
         }
-        event = macdrv_create_event(MOUSE_MOVED_RELATIVE, window);
-        event->mouse_moved.x = dx;
-        event->mouse_moved.y = dy;
-        event->mouse_moved.drag = embed_buttons != 0;
-        event->mouse_moved.time_ms = embed_now_ms();
-        [window.queue postEvent:event];
-        macdrv_release_event(event);
+        macdrv_send_mouse_input(window.hwnd, 0, dx, dy, 0, embed_now_ms(), NULL);
     }
 }
 

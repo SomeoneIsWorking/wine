@@ -1161,7 +1161,7 @@ static void macdrv_client_surface_update(struct client_surface *client)
     {
         CGRect shown;
         macdrv_get_view_shown_rect(surface->cocoa_view, &shown);
-        TRACE_(present)("%p client view %s shown in its window at %s\n", hwnd, wine_dbgstr_rect(&rect),
+        TRACE_(present)("%p client view %s shown in its window at %s\n", hwnd, wine_dbgstr_rect(&client->monitor_rect),
                         wine_dbgstr_cgrect(shown));
     }
     release_win_data(data);
