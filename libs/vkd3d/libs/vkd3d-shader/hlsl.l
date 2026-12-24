@@ -35,6 +35,8 @@ static void update_location(struct hlsl_ctx *ctx, YYLTYPE *loc);
 
 static void apply_escape_sequences(char *str);
 
+static int resolve_state_value(struct hlsl_ctx *ctx, const char *text, int keyword, YYSTYPE *value);
+
 #define YY_USER_ACTION update_location(yyget_extra(yyscanner), yyget_lloc(yyscanner));
 
 %}
@@ -111,7 +113,7 @@ InputPatch              {return KW_INPUTPATCH;          }
 LineStream              {return KW_LINESTREAM;          }
 line                    {return KW_LINE;                }
 lineadj                 {return KW_LINEADJ;             }
-linear                  {return KW_LINEAR;              }
+linear                  {return resolve_state_value(yyget_extra(yyscanner), yytext, KW_LINEAR, yylval);}
 matrix                  {return KW_MATRIX;              }
 namespace               {return KW_NAMESPACE;           }
 nointerpolation         {return KW_NOINTERPOLATION;     }
@@ -124,7 +126,7 @@ pass                    {return KW_PASS;                }
 PixelShader             {return KW_PIXELSHADER;         }
 PointStream             {return KW_POINTSTREAM;         }
 pixelshader             {return KW_PIXELSHADER;         }
-point                   {return KW_POINT;               }
+point                   {return resolve_state_value(yyget_extra(yyscanner), yytext, KW_POINT, yylval);}
 RasterizerOrderedBuffer           {return KW_RASTERIZERORDEREDBUFFER;            }
 RasterizerOrderedStructuredBuffer {return KW_RASTERIZERORDEREDSTRUCTUREDBUFFER;  }
 RasterizerOrderedTexture1D        {return KW_RASTERIZERORDEREDTEXTURE1D;         }
@@ -167,7 +169,7 @@ tbuffer                 {return KW_TBUFFER;             }
 (?i:technique)          {return KW_TECHNIQUE;           }
 technique10             {return KW_TECHNIQUE10;         }
 technique11             {return KW_TECHNIQUE11;         }
-texture                 {return KW_TEXTURE;             }
+texture                 {return resolve_state_value(yyget_extra(yyscanner), yytext, KW_TEXTURE, yylval);}
 Texture1D               {return KW_TEXTURE1D;           }
 texture1D               {return KW_TEXTURE1D;           }
 Texture1DArray          {return KW_TEXTURE1DARRAY;      }
@@ -489,4 +491,15 @@ static void apply_escape_sequences(char *str)
         ++i;
     }
     str[k++] = '\0';
+}
+
+/* Some keywords are also the names of state values, like "MinFilter = linear;". */
+static int resolve_state_value(struct hlsl_ctx *ctx, const char *text, int keyword, YYSTYPE *value)
+{
+    if (!ctx->in_state_block)
+        return keyword;
+
+    if (!(value->name = hlsl_strdup(ctx, text)))
+        return 0;
+    return NEW_IDENTIFIER;
 }
