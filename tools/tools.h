@@ -777,7 +777,9 @@ static inline char *get_bindir( const char *argv0 )
 #ifndef _WIN32
     char *dir = NULL;
 
-#if defined(__linux__) || defined(__FreeBSD_kernel__) || defined(__NetBSD__) \
+#if defined(__ANDROID__)
+    /* /proc/self/exe is the system's linker in an app that may not execute its data files */
+#elif defined(__linux__) || defined(__FreeBSD_kernel__) || defined(__NetBSD__) \
         || defined(__CYGWIN__) || defined(__MSYS__)
     dir = realpath( "/proc/self/exe", NULL );
 #elif defined (__FreeBSD__) || defined(__DragonFly__)
