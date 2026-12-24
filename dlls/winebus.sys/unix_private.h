@@ -222,6 +222,10 @@ struct unix_device
 extern void *raw_device_create(const struct raw_device_vtbl *vtbl, SIZE_T size);
 extern void *hid_device_create(const struct hid_device_vtbl *vtbl, SIZE_T size);
 
+extern NTSTATUS android_bus_init(void *);
+extern NTSTATUS android_bus_wait(void *);
+extern NTSTATUS android_bus_stop(void *);
+
 extern NTSTATUS sdl_bus_init(void *);
 extern NTSTATUS sdl_bus_wait(void *);
 extern NTSTATUS sdl_bus_stop(void *);

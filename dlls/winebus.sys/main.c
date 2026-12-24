@@ -1279,6 +1279,18 @@ static void bus_options_cleanup(void)
     list_init(&options.devices);
 }
 
+static NTSTATUS android_driver_init(void)
+{
+    struct bus_main_params bus =
+    {
+        .name = L"ANDROID",
+        .init_args = &options,
+        .init_code = android_init,
+        .wait_code = android_wait,
+    };
+    return bus_main_thread_start(&bus);
+}
+
 static NTSTATUS sdl_driver_init(void)
 {
     struct bus_main_params bus =
@@ -1333,6 +1345,7 @@ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
         mouse_device_create();
         keyboard_device_create();
 
+        android_driver_init();
         if (!sdl_driver_init()) options.disable_input = TRUE;
         udev_driver_init();
         iohid_driver_init();
@@ -1343,6 +1356,7 @@ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
         irp->IoStatus.Status = STATUS_SUCCESS;
         break;
     case IRP_MN_REMOVE_DEVICE:
+        winebus_call(android_stop, NULL);
         winebus_call(sdl_stop, NULL);
         winebus_call(udev_stop, NULL);
         winebus_call(iohid_stop, NULL);

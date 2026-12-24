@@ -307,6 +307,9 @@ static NTSTATUS unix_device_set_feature_report(void *args)
 
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
+    android_bus_init,
+    android_bus_wait,
+    android_bus_stop,
     sdl_bus_init,
     sdl_bus_wait,
     sdl_bus_stop,

@@ -139,6 +139,9 @@ struct device_report_params
 
 enum unix_funcs
 {
+    android_init,
+    android_wait,
+    android_stop,
     sdl_init,
     sdl_wait,
     sdl_stop,

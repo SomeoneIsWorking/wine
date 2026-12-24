@@ -29,10 +29,16 @@ import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
+import android.hardware.input.InputManager;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.preference.PreferenceManager;
 import android.system.ErrnoException;
 import android.util.Log;
@@ -55,6 +61,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Locale;
@@ -80,6 +88,7 @@ public class WineActivity extends Activity
     protected WineWindow desktop_window;
     protected WineWindow message_window;
     private PointerIcon current_cursor;
+    private Pads pads;
 
     private static final Handler uiHandler = new Handler(Looper.getMainLooper());
 
@@ -233,6 +242,7 @@ public class WineActivity extends Activity
         for ( String lib : new String[] { "ntdll.so", "win32u.so", "wineandroid.so" } )
             System.load( dlldir.toString() + get_so_dir(wine_abi) + "/" + lib );
         prefix.mkdirs();
+        pads = new Pads( new File( prefix, ".android-pads" ));
 
         runWine( loader.toString(), log );
     }
@@ -412,6 +422,263 @@ public class WineActivity extends Activity
             copyAssetFile( name );
             runOnUiThread( new Runnable() { public void run() {
                 progress_dialog.incrementProgressBy( 1 ); }});
+        }
+    }
+
+    @Override
+    public boolean dispatchKeyEvent( KeyEvent event )
+    {
+        if (pads != null && pads.key_event( event )) return true;
+        return super.dispatchKeyEvent( event );
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent( MotionEvent event )
+    {
+        if (pads != null && pads.motion_event( event )) return true;
+        return super.dispatchGenericMotionEvent( event );
+    }
+
+    @Override
+    protected void onPause()
+    {
+        if (pads != null) pads.release_all();
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy()
+    {
+        if (pads != null) pads.close();
+        super.onDestroy();
+    }
+
+    // The controllers Android tells this activity of, passed on to Wine's controller bus: it connects to a socket
+    // in the prefix, gets each controller's whole state and sends rumble back (winebus.sys/bus_android.c)
+
+    private class Pads implements InputManager.InputDeviceListener, Runnable
+    {
+        private static final int ADDED = 1, REMOVED = 2, STATE = 3, RUMBLE = 4;
+        private static final int MESSAGE_SIZE = 24, AXES = 6;
+        private static final int DPAD_UP = 10, DPAD_RIGHT = 11, DPAD_DOWN = 12, DPAD_LEFT = 13;
+
+        private class Pad
+        {
+            int keys;     // held buttons, as bits by their number in the bus's report
+            int hat;      // the D-pad's when it is an axis
+            final short[] axes = new short[AXES];
+        }
+
+        private final InputManager manager = getSystemService( InputManager.class );
+        private final HashMap<Integer,Pad> pads = new HashMap<Integer,Pad>();
+        private final LocalSocket bound = new LocalSocket();
+        private LocalServerSocket server;
+        private LocalSocket bus;
+
+        Pads( File socket )
+        {
+            socket.delete();
+            try
+            {
+                bound.bind( new LocalSocketAddress( socket.toString(), LocalSocketAddress.Namespace.FILESYSTEM ));
+                server = new LocalServerSocket( bound.getFileDescriptor() );
+            }
+            catch ( IOException e )
+            {
+                Log.e( LOGTAG, "no controllers: " + e );
+                return;
+            }
+            manager.registerInputDeviceListener( this, uiHandler );
+            for (int id : manager.getInputDeviceIds()) onInputDeviceAdded( id );
+            new Thread( this, "wine-pads" ).start();
+        }
+
+        /* the bus, one at a time: it goes with the prefix's last program and comes with the next */
+        @Override
+        public void run()
+        {
+            while (true)
+            {
+                try
+                {
+                    LocalSocket socket = server.accept();
+                    synchronized (this)
+                    {
+                        bus = socket;
+                        for (Integer id : pads.keySet()) send( ADDED, id, 0, null );
+                    }
+                    read( socket.getInputStream() );
+                    socket.close();
+                }
+                catch ( IOException e )
+                {
+                    if (server == null || !server.getFileDescriptor().valid()) return;
+                }
+            }
+        }
+
+        private void read( InputStream in ) throws IOException
+        {
+            byte[] bytes = new byte[MESSAGE_SIZE];
+            int have = 0, got;
+            while ((got = in.read( bytes, have, MESSAGE_SIZE - have )) > 0)
+            {
+                if ((have += got) < MESSAGE_SIZE) continue;
+                have = 0;
+                ByteBuffer message = ByteBuffer.wrap( bytes ).order( ByteOrder.LITTLE_ENDIAN );
+                if (message.getInt() == RUMBLE)
+                    rumble( message.getInt(), message.getInt(), message.getShort() & 0xffff, message.getShort() & 0xffff );
+            }
+        }
+
+        private void rumble( int id, int duration, int strong, int weak )
+        {
+            InputDevice device = manager.getInputDevice( id );
+            Vibrator motor = device == null ? null : device.getVibrator();
+            int strength = Math.max( strong, weak ) >> 8;
+            if (motor == null || !motor.hasVibrator()) return;
+            if (strength == 0 || duration == 0) motor.cancel();
+            else motor.vibrate( VibrationEffect.createOneShot( duration & 0xffffffffL, motor.hasAmplitudeControl()
+                                                               ? strength : VibrationEffect.DEFAULT_AMPLITUDE ));
+        }
+
+        private synchronized void send( int type, int id, int buttons, short[] axes )
+        {
+            if (bus == null) return;
+            ByteBuffer message = ByteBuffer.allocate( MESSAGE_SIZE ).order( ByteOrder.LITTLE_ENDIAN );
+            message.putInt( type ).putInt( id ).putInt( buttons );
+            for (int i = 0; axes != null && i < AXES; i++) message.putShort( axes[i] );
+            try
+            {
+                bus.getOutputStream().write( message.array() );
+            }
+            catch ( IOException e )
+            {
+                bus = null;
+            }
+        }
+
+        private void send_state( int id, Pad pad )
+        {
+            send( STATE, id, pad.keys | pad.hat, pad.axes );
+        }
+
+        @Override
+        public synchronized void onInputDeviceAdded( int id )
+        {
+            InputDevice device = manager.getInputDevice( id );
+            if (device == null || device.isVirtual() || pads.containsKey( id )) return;
+            if (!device.supportsSource( InputDevice.SOURCE_GAMEPAD ) || !device.supportsSource( InputDevice.SOURCE_JOYSTICK )) return;
+            pads.put( id, new Pad() );
+            send( ADDED, id, 0, null );
+        }
+
+        @Override
+        public synchronized void onInputDeviceRemoved( int id )
+        {
+            if (pads.remove( id ) != null) send( REMOVED, id, 0, null );
+        }
+
+        @Override
+        public void onInputDeviceChanged( int id )
+        {
+        }
+
+        /* another window took the input: nothing stays held */
+        synchronized void release_all()
+        {
+            for (Map.Entry<Integer,Pad> entry : pads.entrySet())
+            {
+                entry.setValue( new Pad() );
+                send_state( entry.getKey(), entry.getValue() );
+            }
+        }
+
+        void close()
+        {
+            manager.unregisterInputDeviceListener( this );
+            try { bound.close(); } catch ( IOException e ) {}
+        }
+
+        /* a button's number in the bus's report */
+        private int button_of( int keycode )
+        {
+            switch (keycode)
+            {
+            case KeyEvent.KEYCODE_BUTTON_A: return 0;
+            case KeyEvent.KEYCODE_BUTTON_B: return 1;
+            case KeyEvent.KEYCODE_BUTTON_X: return 2;
+            case KeyEvent.KEYCODE_BUTTON_Y: return 3;
+            case KeyEvent.KEYCODE_BUTTON_L1: return 4;
+            case KeyEvent.KEYCODE_BUTTON_R1: return 5;
+            case KeyEvent.KEYCODE_BUTTON_SELECT: return 6;
+            case KeyEvent.KEYCODE_BUTTON_START: return 7;
+            case KeyEvent.KEYCODE_BUTTON_THUMBL: return 8;
+            case KeyEvent.KEYCODE_BUTTON_THUMBR: return 9;
+            case KeyEvent.KEYCODE_DPAD_UP: return DPAD_UP;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: return DPAD_RIGHT;
+            case KeyEvent.KEYCODE_DPAD_DOWN: return DPAD_DOWN;
+            case KeyEvent.KEYCODE_DPAD_LEFT: return DPAD_LEFT;
+            case KeyEvent.KEYCODE_BUTTON_MODE: return 16;
+            default: return -1;
+            }
+        }
+
+        synchronized boolean key_event( KeyEvent event )
+        {
+            Pad pad = pads.get( event.getDeviceId() );
+            if (pad == null) return false;
+            boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+            int keycode = event.getKeyCode(), button = button_of( keycode );
+            if (button >= 0) pad.keys = down ? pad.keys | 1 << button : pad.keys & ~(1 << button);
+            else if (keycode == KeyEvent.KEYCODE_BUTTON_L2 || keycode == KeyEvent.KEYCODE_BUTTON_R2)
+            {
+                boolean left = keycode == KeyEvent.KEYCODE_BUTTON_L2;
+                if (has_trigger( event.getDevice(), left )) return true;  // its axis says more
+                pad.axes[left ? 4 : 5] = down ? Short.MAX_VALUE : 0;
+            }
+            else return false;
+            send_state( event.getDeviceId(), pad );
+            return true;
+        }
+
+        private boolean has( InputDevice device, int axis )
+        {
+            return device != null && device.getMotionRange( axis, InputDevice.SOURCE_JOYSTICK ) != null;
+        }
+
+        private boolean has_trigger( InputDevice device, boolean left )
+        {
+            return has( device, left ? MotionEvent.AXIS_LTRIGGER : MotionEvent.AXIS_RTRIGGER ) ||
+                   has( device, left ? MotionEvent.AXIS_BRAKE : MotionEvent.AXIS_GAS );
+        }
+
+        private short stick( float value )
+        {
+            return (short)Math.round( Math.max( -1, Math.min( 1, value )) * Short.MAX_VALUE );
+        }
+
+        private short trigger( MotionEvent event, int axis, int other )
+        {
+            return stick( Math.max( 0, Math.max( event.getAxisValue( axis ), event.getAxisValue( other ))));
+        }
+
+        synchronized boolean motion_event( MotionEvent event )
+        {
+            Pad pad = pads.get( event.getDeviceId() );
+            if (pad == null || !event.isFromSource( InputDevice.SOURCE_JOYSTICK )) return false;
+            /* the right stick is Z and RZ; the triggers have axes of their own beside it */
+            float hat_x = event.getAxisValue( MotionEvent.AXIS_HAT_X ), hat_y = event.getAxisValue( MotionEvent.AXIS_HAT_Y );
+            pad.axes[0] = stick( event.getAxisValue( MotionEvent.AXIS_X ));
+            pad.axes[1] = stick( -event.getAxisValue( MotionEvent.AXIS_Y ));
+            pad.axes[2] = stick( event.getAxisValue( MotionEvent.AXIS_Z ));
+            pad.axes[3] = stick( -event.getAxisValue( MotionEvent.AXIS_RZ ));
+            pad.axes[4] = trigger( event, MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_BRAKE );
+            pad.axes[5] = trigger( event, MotionEvent.AXIS_RTRIGGER, MotionEvent.AXIS_GAS );
+            pad.hat = (hat_y < -0.5f ? 1 << DPAD_UP : 0) | (hat_x > 0.5f ? 1 << DPAD_RIGHT : 0) |
+                      (hat_y > 0.5f ? 1 << DPAD_DOWN : 0) | (hat_x < -0.5f ? 1 << DPAD_LEFT : 0);
+            send_state( event.getDeviceId(), pad );
+            return true;
         }
     }
 
