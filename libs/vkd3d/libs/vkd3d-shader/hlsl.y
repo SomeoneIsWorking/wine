@@ -7543,6 +7543,7 @@ name_opt:
 pass:
       KW_PASS name_opt annotations_opt '{' state_block_start state_block '}'
         {
+            ctx->in_state_block = 0;
             add_pass(ctx, $2, $3, $6, &@1);
         }
 
