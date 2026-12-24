@@ -49,11 +49,16 @@
  * On x86_64, PAGEZERO is one 4K page and then a zero-fill WINE_RESERVE
  * section is used to reserve the low 8GB of address space.
  *
- * On ARM64, PAGEZERO is used to reserve the low 8GB of address space.
+ * On ARM64, PAGEZERO is used to reserve the low 4GB of address space, and the build
+ * moves WINE_RESERVE to 0x100000000-0x158000000, below the loader: 64-bit executables
+ * that can't be relocated have their base there, mostly 0x140000000. It is higher if
+ * macOS slides the loader.
  */
-#ifdef __x86_64__
 __asm__(".zerofill WINE_RESERVE,WINE_RESERVE");
+#ifdef __x86_64__
 static char __wine_reserve[0x1fffff000] __attribute__((section("WINE_RESERVE, WINE_RESERVE")));
+#else
+static char __wine_reserve[0x4000] __attribute__((used, section("WINE_RESERVE, WINE_RESERVE")));
 #endif
 
 static struct wine_preload_info preload_info[] =
@@ -62,11 +67,17 @@ static struct wine_preload_info preload_info[] =
     { __wine_reserve,  sizeof(__wine_reserve)  }, /*         0x1000 -    0x200000000: low 8GB */
 #else
     { (void *)0x1000, 0 },                        /*         0x1000 - end of PAGEZERO */
+    { NULL, 0 },                                  /*    0x100000000 -    0x158000000 */
 #endif
     { 0, 0 }                                      /* end of list */
 };
 
+#ifdef __x86_64__
 __attribute((visibility("default"))) struct wine_preload_info *wine_main_preload_info = preload_info;
+#else
+/* not initialized here, dyld takes the lowest segment for the base when it relocates pointers */
+__attribute((visibility("default"))) struct wine_preload_info *wine_main_preload_info;
+#endif
 
 static void init_reserved_areas(void)
 {
@@ -74,6 +85,8 @@ static void init_reserved_areas(void)
 
 #ifndef __x86_64__
     Dl_info dli;
+
+    wine_main_preload_info = preload_info;
     /* Fill in the size of PAGEZERO */
     if (dladdr( __func__, &dli ))
     {
@@ -81,6 +94,15 @@ static void init_reserved_areas(void)
         getsegmentdata( dli.dli_fbase, "__PAGEZERO", &size );
         if (size)
             wine_main_preload_info[0].size = size - (intptr_t)wine_main_preload_info[0].addr;
+    }
+    if (wine_main_preload_info[0].size)
+    {
+        unsigned long size = 0;
+        intptr_t addr = (intptr_t)getsegmentdata( dli.dli_fbase, "WINE_RESERVE", &size );
+        intptr_t start = (addr + 0xffff) & ~(intptr_t)0xffff;  /* the slide is a multiple of 16K */
+
+        wine_main_preload_info[1].addr = (void *)start;
+        wine_main_preload_info[1].size = ((addr + size) & ~(intptr_t)0xffff) - start;
     }
 #endif
 

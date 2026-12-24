@@ -3570,13 +3570,14 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
                                 ULONG_PTR limit_low, ULONG_PTR limit_high, ULONG alloc_type )
 {
     unsigned int vprot = SEC_IMAGE | SEC_FILE | VPROT_COMMITTED | VPROT_READ | VPROT_EXEC | VPROT_WRITECOPY;
+    ULONG_PTR base_limit = limit_low;
     client_ptr_t base;
     NTSTATUS status;
 
     limit_low = max( limit_low, (ULONG_PTR)address_space_start );  /* make sure the DOS area remains free */
     if (!limit_high) limit_high = (ULONG_PTR)user_space_limit;
 
-    /* first try the specified base */
+    /* first try the specified base; a 64-bit one can be below the address space start */
 
     if (!(base = image_info->map_addr))
     {
@@ -3607,8 +3608,9 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
     if (base && base < size_4g && !is_machine_64bit( image_info->machine )) base += wow64_base;
     if (base && (ULONG_PTR)base == base)
     {
+        if (base < size_4g || !is_machine_64bit( image_info->machine )) base_limit = limit_low;
         status = map_view( view_ret, wine_server_get_ptr( base ), size,
-                           alloc_type, vprot, limit_low, limit_high, 0 );
+                           alloc_type, vprot, base_limit, limit_high, 0 );
         if (!status) return status;
     }
 

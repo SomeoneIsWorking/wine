@@ -996,7 +996,7 @@ case $host_os in
       aarch64)
         wine_use_preloader=no
         WINELOADER_PROGRAMS="wine.app"
-        AS_VAR_APPEND([WINELOADER_LDFLAGS],[" -Wl,-segalign,0x4000,-no_fixup_chains"])
+        AS_VAR_APPEND([WINELOADER_LDFLAGS],[" -Wl,-segalign,0x4000,-segaddr,__TEXT,0x158000000,-segaddr,__DATA_CONST,0x158040000,-segaddr,__DATA,0x158080000,-segaddr,WINE_RESERVE,0x1580c0000"])
         AC_PATH_PROG([CODESIGN],[codesign])
         CODESIGN_IDENTITY=${CODESIGN_IDENTITY:-"-"}
         ;;

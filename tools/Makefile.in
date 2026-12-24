@@ -1,13 +1,16 @@
 PROGRAMS = \
 	install \
 	makedep \
-	make_xftmpl
+	make_xftmpl \
+	reserve_segment
 
 SOURCES = \
 	install.c \
 	make_xftmpl.c \
-	makedep.c
+	makedep.c \
+	reserve_segment.c
 
 install_OBJS = install.o
 makedep_OBJS = makedep.o
 make_xftmpl_OBJS = make_xftmpl.o
+reserve_segment_OBJS = reserve_segment.o

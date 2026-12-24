@@ -444,21 +444,30 @@ char *get_alternate_wineloader( WORD machine )
 }
 
 
+#ifdef __APPLE__
+/* the loader reserves address ranges, they are only at the right place if it isn't moved */
+static void exec_without_aslr( char **argv )
+{
+    posix_spawnattr_t attr;
+
+    posix_spawnattr_init( &attr );
+    posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETEXEC | _POSIX_SPAWN_DISABLE_ASLR );
+    posix_spawn( NULL, argv[0], NULL, &attr, argv, *_NSGetEnviron() );
+    posix_spawnattr_destroy( &attr );
+}
+#endif
+
 static void preloader_exec( char **argv )
 {
 #ifdef HAVE_WINE_PRELOADER
     asprintf( &argv[0], "%s-preloader", argv[1] );
 #ifdef __APPLE__
-    {
-        posix_spawnattr_t attr;
-        posix_spawnattr_init( &attr );
-        posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETEXEC | _POSIX_SPAWN_DISABLE_ASLR );
-        posix_spawn( NULL, argv[0], NULL, &attr, argv, *_NSGetEnviron() );
-        posix_spawnattr_destroy( &attr );
-    }
+    exec_without_aslr( argv );
 #endif
     execv( argv[0], argv );
     free( argv[0] );
+#elif defined(__APPLE__)
+    exec_without_aslr( argv + 1 );
 #endif
     execv( argv[1], argv + 1 );
 }
@@ -1970,8 +1979,8 @@ static int pre_exec(void)
         setenv( "DYLD_LIBRARY_PATH", path, 1 );
         return 1;
     }
-#ifdef HAVE_WINE_PRELOADER
-    return 1;
+#if defined(HAVE_WINE_PRELOADER) || defined(__aarch64__)
+    return 1;  /* the loader has to run without ASLR */
 #else
     return 0;
 #endif

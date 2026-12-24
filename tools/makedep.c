@@ -167,6 +167,7 @@ static const char *runtest;
 static const char *install;
 static const char *makedep;
 static const char *make_xftmpl;
+static const char *reserve_segment;
 static const char *sfnt2fon;
 static const char *winebuild;
 static const char *winegcc;
@@ -4235,6 +4236,7 @@ static void output_programs( struct makefile *make )
         struct strarray objs     = get_expanded_file_local_var( make, name, "OBJS" );
         struct strarray symlinks = get_expanded_file_local_var( make, name, "SYMLINKS" );
         struct strarray codesign_flags = get_expanded_file_local_var( make, name, "CODESIGN_FLAGS" );
+        struct strarray reserve_args = get_expanded_file_local_var( make, name, "RESERVE_SEGMENT" );
         struct strarray all_libs = get_expanded_make_var_array( make, "UNIX_LIBS" );
 
         if (!objs.count) objs = make->object_files[arch];
@@ -4279,12 +4281,20 @@ static void output_programs( struct makefile *make )
         output( "%s:", obj_dir_path( make, program ) );
         output_filenames_obj_dir( make, objs );
         output_filenames( deps );
+        if (reserve_args.count) output_filename( reserve_segment );
         output( "\n" );
         output( "\t%s$(CC) -o $@", cmd_prefix( "CCLD" ));
         output_filenames_obj_dir( make, objs );
         output_filenames( all_libs );
         output_filenames( ldflags );
         output( "\n" );
+        if (reserve_args.count)
+        {
+            output( "\t%s%s", cmd_prefix( "GEN" ), reserve_segment );
+            output_filenames( reserve_args );
+            output_filename( "$@" );
+            output( "\n" );
+        }
         if (codesign && codesign_flags.count)
         {
             output( "\t%s%s", cmd_prefix( "GEN" ), codesign );
@@ -5217,6 +5227,7 @@ int main( int argc, char *argv[] )
     install     = tools_base_path( "install" );
     makedep     = tools_base_path( "makedep" );
     make_xftmpl = tools_base_path( "make_xftmpl" );
+    reserve_segment = tools_base_path( "reserve_segment" );
     sfnt2fon    = tools_path( "sfnt2fon" );
     winebuild   = tools_path( "winebuild" );
     winegcc     = tools_path( "winegcc" );
