@@ -969,6 +969,8 @@ BOOL ANDROID_CreateWindow( HWND hwnd )
 
         if (!(data = alloc_win_data( hwnd ))) return FALSE;
         release_win_data( data );
+        /* the activity shows this desktop, so what keyboards and controllers do is for it */
+        if (GetCurrentThreadId() == desktop_tid) NtUserSwitchDesktop( NtUserGetThreadDesktop( desktop_tid ));
     }
     return TRUE;
 }
