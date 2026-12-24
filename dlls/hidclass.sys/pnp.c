@@ -497,8 +497,6 @@ static NTSTATUS pdo_pnp( DEVICE_OBJECT *device, IRP *irp )
         }
 
         case IRP_MN_START_DEVICE:
-            send_wm_input_device_change( pdo, GIDC_ARRIVAL );
-
             if ((status = IoRegisterDeviceInterface( device, pdo->base.class_guid, NULL, &pdo->link_name )))
             {
                 ERR( "Failed to register interface, status %#lx.\n", status );
@@ -522,6 +520,8 @@ static NTSTATUS pdo_pnp( DEVICE_OBJECT *device, IRP *irp )
             if (pdo->is_keyboard) IoSetDeviceInterfaceState( &pdo->keyboard_link_name, TRUE );
 
             pdo->removed = FALSE;
+            /* programs look the device up at once, so it has to be registered by now */
+            send_wm_input_device_change( pdo, GIDC_ARRIVAL );
             status = STATUS_SUCCESS;
             break;
 
