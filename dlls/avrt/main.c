@@ -37,6 +37,27 @@ static inline WCHAR *strdupAW(const char *src)
     return dst;
 }
 
+/* The handle holds the priority to go back to, which is all there is to a task here. */
+#define TASK_HANDLE 0x12345600
+
+/* Raise the calling thread for a task that feeds or drains a sound device. */
+static HANDLE start_task(const WCHAR *name)
+{
+    static const WCHAR *const sound_tasks[] = {L"Audio", L"Capture", L"Playback", L"Pro Audio"};
+    int previous = GetThreadPriority(GetCurrentThread());
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(sound_tasks); i++)
+        if (!wcsicmp(name, sound_tasks[i])) break;
+
+    if (i < ARRAY_SIZE(sound_tasks))
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    else
+        FIXME("%s keeps its priority\n", debugstr_w(name));
+
+    return (HANDLE)(ULONG_PTR)(TASK_HANDLE | (previous & 0xff));
+}
+
 HANDLE WINAPI AvSetMmThreadCharacteristicsA(const char *name, DWORD *index)
 {
     WCHAR *nameW = NULL;
@@ -56,7 +77,7 @@ HANDLE WINAPI AvSetMmThreadCharacteristicsA(const char *name, DWORD *index)
 
 HANDLE WINAPI AvSetMmThreadCharacteristicsW(const WCHAR *name, DWORD *index)
 {
-    FIXME("(%s,%p): stub\n", debugstr_w(name), index);
+    TRACE("(%s,%p)\n", debugstr_w(name), index);
 
     if (!name)
     {
@@ -70,7 +91,7 @@ HANDLE WINAPI AvSetMmThreadCharacteristicsW(const WCHAR *name, DWORD *index)
         return NULL;
     }
 
-    return (HANDLE)0x12345678;
+    return start_task(name);
 }
 
 BOOL WINAPI AvQuerySystemResponsiveness(HANDLE AvrtHandle, ULONG *value)
@@ -81,8 +102,15 @@ BOOL WINAPI AvQuerySystemResponsiveness(HANDLE AvrtHandle, ULONG *value)
 
 BOOL WINAPI AvRevertMmThreadCharacteristics(HANDLE AvrtHandle)
 {
-    FIXME("(%p): stub\n", AvrtHandle);
-    return TRUE;
+    TRACE("(%p)\n", AvrtHandle);
+
+    if (((ULONG_PTR)AvrtHandle & ~(ULONG_PTR)0xff) != TASK_HANDLE)
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+
+    return SetThreadPriority(GetCurrentThread(), (signed char)(ULONG_PTR)AvrtHandle);
 }
 
 BOOL WINAPI AvSetMmThreadPriority(HANDLE AvrtHandle, AVRT_PRIORITY prio)
@@ -117,7 +145,7 @@ HANDLE WINAPI AvSetMmMaxThreadCharacteristicsA(const char *task1, const char *ta
 
 HANDLE WINAPI AvSetMmMaxThreadCharacteristicsW(const WCHAR *task1, const WCHAR *task2, DWORD *index)
 {
-    FIXME("(%s,%s,%p): stub\n", debugstr_w(task1), debugstr_w(task2), index);
+    TRACE("(%s,%s,%p)\n", debugstr_w(task1), debugstr_w(task2), index);
 
     if (!task1 || task2)
     {
@@ -131,5 +159,5 @@ HANDLE WINAPI AvSetMmMaxThreadCharacteristicsW(const WCHAR *task1, const WCHAR *
         return NULL;
     }
 
-    return (HANDLE)0x12345678;
+    return start_task(task1);
 }
