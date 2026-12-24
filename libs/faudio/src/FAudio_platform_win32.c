@@ -174,6 +174,7 @@ static DWORD WINAPI FAudio_AudioClientThread(void *user)
 	UINT frames, padding = 0;
 
 	FAudio_set_thread_name(__func__);
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 
 	hr = IAudioClient_GetService(
 		args->client,
@@ -986,7 +987,11 @@ void FAudio_PlatformWaitThread(FAudioThread thread, int32_t *retval)
 
 void FAudio_PlatformThreadPriority(FAudioThreadPriority priority)
 {
-	/* FIXME */
+	int value = THREAD_PRIORITY_NORMAL;
+
+	if (priority == FAUDIO_THREAD_PRIORITY_LOW) value = THREAD_PRIORITY_LOWEST;
+	else if (priority == FAUDIO_THREAD_PRIORITY_HIGH) value = THREAD_PRIORITY_HIGHEST;
+	SetThreadPriority(GetCurrentThread(), value);
 }
 
 uint64_t FAudio_PlatformGetThreadID(void)
