@@ -224,8 +224,12 @@ struct gpu_info
 
 extern BOOL get_vulkan_gpus( struct list *gpus );
 
-/* vulkan_passes.c */
+/* vulkan_images.c */
 struct vulkan_device;
+extern void vulkan_add_swapchain_image( struct vulkan_device *device );
+extern void vulkan_forget_swapchain_images( struct vulkan_device *device );
+
+/* vulkan_passes.c */
 extern void vulkan_merge_render_passes( struct vulkan_device *device );
 extern void vulkan_forget_render_passes( struct vulkan_device *device );
 
