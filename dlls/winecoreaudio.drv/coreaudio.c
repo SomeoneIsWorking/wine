@@ -100,6 +100,8 @@ struct coreaudio_stream
     INT32 getbuf_last;
     WAVEFORMATEX *fmt;
     BYTE *local_buffer, *cap_buffer, *wrap_buffer, *resamp_buffer, *tmp_buffer;
+
+    FILE *dump; /* sound probe, see open_dump() */
 };
 
 static const REFERENCE_TIME def_period = 100000;
@@ -388,6 +390,71 @@ static void silence_buffer(struct coreaudio_stream *stream, BYTE *buffer, UINT32
         memset(buffer, 0, frames * stream->fmt->nBlockAlign);
 }
 
+struct wav_header
+{
+    char riff[4];
+    UINT32 riff_size;
+    char wave_fmt[8];
+    UINT32 fmt_size;
+    UINT16 tag, channels;
+    UINT32 rate, bytes_per_sec;
+    UINT16 block_align, bits;
+    char data[4];
+    UINT32 data_size;
+};
+
+static void write_dump_header(struct coreaudio_stream *stream, UINT32 data_size)
+{
+    const WAVEFORMATEX *fmt = stream->fmt;
+    const WAVEFORMATEXTENSIBLE *fmtex = (const WAVEFORMATEXTENSIBLE *)fmt;
+    BOOL is_float = fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
+                    (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+                     IsEqualGUID(&fmtex->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT));
+    struct wav_header header = {.riff = "RIFF", .wave_fmt = "WAVEfmt ", .data = "data"};
+
+    header.riff_size = data_size + sizeof(header) - 8;
+    header.fmt_size = 16;
+    header.tag = is_float ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
+    header.channels = fmt->nChannels;
+    header.rate = fmt->nSamplesPerSec;
+    header.bits = fmt->wBitsPerSample;
+    header.block_align = header.channels * header.bits / 8;
+    header.bytes_per_sec = header.rate * header.block_align;
+    header.data_size = data_size;
+    fwrite(&header, sizeof(header), 1, stream->dump);
+}
+
+/* With WINECOREAUDIO_DUMP=<folder> each stream's sound goes to a WAV file there, gaps included,
+ * and the device plays silence. */
+static void open_dump(struct coreaudio_stream *stream)
+{
+    static LONG count;
+    const char *dir = getenv("WINECOREAUDIO_DUMP");
+    char path[PATH_MAX];
+
+    if (!dir || !*dir) return;
+    snprintf(path, sizeof(path), "%s/sound-%d-%d.wav", dir, (int)getpid(), (int)InterlockedIncrement(&count));
+    if (!(stream->dump = fopen(path, "wb")))
+    {
+        ERR("Couldn't create %s: %s\n", debugstr_a(path), strerror(errno));
+        return;
+    }
+    setvbuf(stream->dump, NULL, _IOFBF, 1 << 18);
+    /* the longest size there is, for a program that ends without closing its stream */
+    write_dump_header(stream, INT_MAX - INT_MAX % stream->fmt->nBlockAlign);
+}
+
+static void close_dump(struct coreaudio_stream *stream)
+{
+    long size;
+
+    if (!stream->dump) return;
+    size = ftell(stream->dump) - (long)sizeof(struct wav_header);
+    rewind(stream->dump);
+    write_dump_header(stream, size);
+    fclose(stream->dump);
+}
+
 /* CA is pulling data from us */
 static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
         const AudioTimeStamp *ts, UInt32 bus, UInt32 nframes,
@@ -419,6 +486,11 @@ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
 
     if(nframes > to_copy_frames)
         silence_buffer(stream, ((BYTE *)data->mBuffers[0].mData) + to_copy_bytes, nframes - to_copy_frames);
+
+    if(stream->dump){
+        if(stream->playing) fwrite(data->mBuffers[0].mData, stream->fmt->nBlockAlign, nframes, stream->dump);
+        silence_buffer(stream, data->mBuffers[0].mData, nframes);
+    }
 
     os_unfair_lock_unlock(&stream->lock);
 
@@ -759,6 +831,8 @@ static NTSTATUS unix_create_stream(void *args)
     params->result = ca_setup_audiounit(stream->flow, stream->unit, stream->fmt, &stream->dev_desc, &stream->converter);
     if(FAILED(params->result)) goto end;
 
+    if(stream->flow == eRender) open_dump(stream);
+
     input.inputProcRefCon = stream;
     if(stream->flow == eCapture){
         input.inputProc = ca_capture_cb;
@@ -809,6 +883,7 @@ end:
     if(FAILED(params->result)){
         if(stream->converter) AudioConverterDispose(stream->converter);
         if(stream->unit) AudioComponentInstanceDispose(stream->unit);
+        close_dump(stream);
         free(stream->fmt);
         free(stream);
     } else {
@@ -837,6 +912,7 @@ static NTSTATUS unix_release_stream( void *args )
     }
 
     if(stream->converter) AudioConverterDispose(stream->converter);
+    close_dump(stream);
     free(stream->resamp_buffer);
     free(stream->wrap_buffer);
     free(stream->cap_buffer);
