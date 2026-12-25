@@ -492,3 +492,7 @@
 @ stdcall -private StrStrIW(wstr wstr) shlwapi.StrStrIW
 @ stdcall -private StrStrW(wstr wstr) shlwapi.StrStrW
 @ stdcall WOWShellExecute(long str str str str long ptr)
+
+# Wine extensions: files and folders asked of the program that started Wine
+@ cdecl __wine_ask_for_files(long ptr ptr)
+@ cdecl __wine_can_ask_for_files()
