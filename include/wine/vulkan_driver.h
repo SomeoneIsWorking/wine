@@ -182,6 +182,7 @@ struct vulkan_physical_device
     uint32_t external_memory_align;
     uint32_t map_placed_align;
     BOOL android_hardware_buffer_map;  /* host-visible memory is an AHardwareBuffer mapped below 4GB */
+    BOOL plain_import_buffers;  /* buffers bind to imported memory only when they do not declare it */
     /* the memory types the client sees, and the host type behind each */
     VkPhysicalDeviceMemoryProperties client_memory_properties;
     uint32_t host_memory_type[VK_MAX_MEMORY_TYPES];

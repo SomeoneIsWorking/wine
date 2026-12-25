@@ -602,7 +602,14 @@ static VkResult init_physical_device( struct vulkan_physical_device *physical_de
         physical_device->extensions.has_VK_ANDROID_external_memory_android_hardware_buffer &&
         physical_device->extensions.has_VK_EXT_queue_family_foreign && load_android_hardware_buffer())
     {
+        VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
+
+        instance->p_vkGetPhysicalDeviceProperties2KHR( host_physical_device, &props );
         physical_device->android_hardware_buffer_map = TRUE;
+        /* Adreno binds a buffer declared for hardware buffers to imported memory alone, never to
+         * device memory, and a plain one to either. */
+        physical_device->plain_import_buffers = driver.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
         TRACE( "Using Android hardware buffers for memory mapping\n" );
     }
 #endif
@@ -989,9 +996,10 @@ static VkResult import_semaphore_from_d3dkmt_sync( struct vulkan_device *device,
     }
 }
 
-/* The handle type of memory win32u imports for a WoW64 process, which its resources must declare. */
+/* The handle type of memory win32u imports for a WoW64 process, when its buffers must declare it. */
 static VkExternalMemoryHandleTypeFlagBits wow64_import_handle_type( const struct vulkan_physical_device *physical_device )
 {
+    if (physical_device->plain_import_buffers) return 0;
     if (physical_device->external_memory_align) return VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     if (physical_device->android_hardware_buffer_map) return VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
     return 0;
