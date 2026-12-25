@@ -953,6 +953,15 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
     return ret;
 }
 
+/* Whether a user APC may be queued to the thread; without in-process synchronization only the server knows. */
+BOOL may_have_user_apc(void)
+{
+    EVENT_BASIC_INFORMATION info;
+
+    if (do_fsync() || inproc_device_fd < 0) return TRUE;
+    return linux_query_event_obj( get_inproc_alert_fd(), &info ) || info.EventState;
+}
+
 static NTSTATUS inproc_signal_and_wait( HANDLE signal, HANDLE wait,
                                         BOOLEAN alertable, const LARGE_INTEGER *timeout )
 {
@@ -2480,6 +2489,12 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
             NTSTATUS ret = fsync_wait_objects( 0, NULL, TRUE, TRUE, timeout );
             if (ret != STATUS_NOT_IMPLEMENTED)
                 return ret;
+        }
+        else if ((status = inproc_wait( 0, NULL, WaitAny, TRUE, timeout )) != STATUS_NOT_IMPLEMENTED)
+        {
+            if (status != STATUS_TIMEOUT) return status;
+            NtYieldExecution();
+            return STATUS_SUCCESS;
         }
         /* Since server_wait will result in an unconditional implicit yield,
            we never return STATUS_NO_YIELD_PERFORMED */

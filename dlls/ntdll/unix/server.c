@@ -886,7 +886,7 @@ NTSTATUS WINAPI NtContinueEx( CONTEXT *context, KCONTINUE_ARGUMENT *args )
     else
         alertable = !!args;
 
-    if (alertable)
+    if (alertable && may_have_user_apc())
     {
         status = server_select( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, 0, NULL, &apc );
         if (status == STATUS_USER_APC) return invoke_user_apc( context, &apc, status );
@@ -903,6 +903,7 @@ NTSTATUS WINAPI NtTestAlert(void)
     struct user_apc apc;
     NTSTATUS status;
 
+    if (!may_have_user_apc()) return STATUS_SUCCESS;
     status = server_select( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, 0, NULL, &apc );
     if (status == STATUS_USER_APC) invoke_user_apc( NULL, &apc, STATUS_SUCCESS );
     return STATUS_SUCCESS;
