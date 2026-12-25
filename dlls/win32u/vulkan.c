@@ -28,11 +28,13 @@
 #include <pthread.h>
 #include <errno.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/ioctl.h>
+#include <linux/dma-buf.h>
+#endif
 #ifdef __ANDROID__
 #include <sys/mman.h>
 #include <sys/socket.h>
-#include <sys/ioctl.h>
-#include <linux/dma-buf.h>
 #include <android/hardware_buffer.h>
 #endif
 
