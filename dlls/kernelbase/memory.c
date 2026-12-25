@@ -53,7 +53,7 @@ static CRITICAL_SECTION memstatus_section = { &critsect_debug, -1, 0, 0, 0, 0 };
 
 static CROSS_PROCESS_WORK_LIST *open_cross_process_connection( HANDLE process )
 {
-#ifdef __aarch64__
+#if defined(__aarch64__) || defined(__arm64ec__)
     CROSS_PROCESS_WORK_LIST *list;
     HANDLE section;
 
@@ -73,7 +73,7 @@ static void close_cross_process_connection( CROSS_PROCESS_WORK_LIST *list )
 static void send_cross_process_notification( CROSS_PROCESS_WORK_LIST *list, UINT id,
                                              const void *addr, SIZE_T size, int nb_args, ... )
 {
-#ifdef __aarch64__
+#if defined(__aarch64__) || defined(__arm64ec__)
     CROSS_PROCESS_WORK_ENTRY *entry;
     void *unused;
     va_list args;
@@ -635,21 +635,23 @@ BOOL WINAPI DECLSPEC_HOTPATCH WriteProcessMemory( HANDLE process, void *addr, co
     {
     case PAGE_READWRITE:
     case PAGE_WRITECOPY:
-    case PAGE_EXECUTE_READWRITE:
-    case PAGE_EXECUTE_WRITECOPY:
         /* already writable */
         if ((status = NtWriteVirtualMemory( process, addr, buffer, size, bytes_written ))) break;
         send_cross_process_notification( list, CrossProcessFlushCache, addr, size, 0 );
         NtFlushInstructionCache( process, addr, size );
         break;
 
+    case PAGE_EXECUTE_READWRITE:
+    case PAGE_EXECUTE_WRITECOPY:
+        /* the process' emulator may be trapping writes, setting the protection stops that */
     case PAGE_EXECUTE:
     case PAGE_EXECUTE_READ:
         /* make it writable */
         base_addr = ROUND_ADDR( addr );
         region_size = ROUND_SIZE( addr, size );
         region_size = min( region_size,  (char *)info.BaseAddress + info.RegionSize - (char *)base_addr );
-        prot |= (info.Type == MEM_PRIVATE) ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_WRITECOPY;
+        if (info.Protect & (PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) prot |= info.Protect;
+        else prot |= (info.Type == MEM_PRIVATE) ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_WRITECOPY;
 
         send_cross_process_notification( list, CrossProcessPreVirtualProtect,
                                          base_addr, region_size, 1, prot );
