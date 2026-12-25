@@ -113,6 +113,12 @@ public abstract class WineDesktop extends ContextWrapper
     /* whether a program's window shows a picture: it drew one, which can be long after the window opened */
     protected void picture_changed( boolean shows ) {}
 
+    /* the program's mouse pointer */
+    protected void pointer_changed( PointerIcon icon ) {}
+
+    /* a touch met a text field, or something else; whether the app opens and closes a keyboard of its own for it */
+    protected boolean text_field( boolean met ) { return false; }
+
     /* starts the first program; once in a process */
     public void start()
     {
@@ -470,6 +476,7 @@ public abstract class WineDesktop extends ContextWrapper
 
         private void follow_cursor()
         {
+            if (text_field( text_cursor )) return;
             if (text_cursor)
             {
                 if (wanted && visible) return;
@@ -1392,6 +1399,7 @@ public abstract class WineDesktop extends ContextWrapper
             current_cursor = PointerIcon.create( bitmap, hotspotx, hotspoty );
         }
         else current_cursor = PointerIcon.getSystemIcon( this, id );
+        pointer_changed( current_cursor );
         screen_keyboard.cursor_changed( id );
     }
 
