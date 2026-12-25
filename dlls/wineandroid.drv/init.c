@@ -42,7 +42,6 @@
 #include "wine/debug.h"
 
 #ifndef WINE_JAVA_CLASS
-#define WINE_JAVA_CLASS "org/winehq/wine/WineActivity"
 #endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(android);
@@ -447,7 +446,12 @@ jint JNI_OnLoad( JavaVM *vm, void *reserved )
     load_android_libs();
 
     if ((*vm)->AttachCurrentThread( vm, &env, NULL ) != JNI_OK) return JNI_ERR;
-    if (!(class = (*env)->FindClass( env, WINE_JAVA_CLASS ))) return JNI_ERR;
+    if (!(class = (*env)->FindClass( env, "org/winehq/wine/WineDesktop" )))
+    {
+        /* an app built before the desktop left the activity */
+        (*env)->ExceptionClear( env );
+        if (!(class = (*env)->FindClass( env, "org/winehq/wine/WineActivity" ))) return JNI_ERR;
+    }
     (*env)->RegisterNatives( env, class, methods, ARRAY_SIZE( methods ));
     (*env)->DeleteLocalRef( env, class );
     return JNI_VERSION_1_6;
