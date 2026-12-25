@@ -709,6 +709,21 @@ jboolean keyboard_event( JNIEnv *env, jobject obj, jint win, jint action, jint k
 {
     union event_data data;
 
+    if (action == AKEY_EVENT_ACTION_MULTIPLE)  /* keycode is a UTF-16 unit that no key types */
+    {
+        memset( &data, 0, sizeof(data) );
+        data.type = KEYBOARD_EVENT;
+        data.kbd.hwnd = LongToHandle( win );
+        data.kbd.lock_state = state;
+        data.kbd.input.type = INPUT_KEYBOARD;
+        data.kbd.input.ki.wScan = keycode;
+        data.kbd.input.ki.dwFlags = KEYEVENTF_UNICODE;
+        send_event( &data );
+        data.kbd.input.ki.dwFlags |= KEYEVENTF_KEYUP;
+        send_event( &data );
+        return JNI_TRUE;
+    }
+
     if ((unsigned int)keycode >= ARRAY_SIZE( keycode_to_vkey ) ||
         !keycode_to_vkey[keycode])
     {

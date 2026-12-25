@@ -37,10 +37,12 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.preference.PreferenceManager;
 import android.system.ErrnoException;
+import android.text.InputType;
 import android.util.Log;
 import android.view.InputDevice;
 import android.view.KeyEvent;
@@ -54,6 +56,11 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -89,6 +96,7 @@ public class WineActivity extends Activity
     protected WineWindow message_window;
     private PointerIcon current_cursor;
     private Pads pads;
+    private final ScreenKeyboard screen_keyboard = new ScreenKeyboard();
 
     private static final Handler uiHandler = new Handler(Looper.getMainLooper());
 
@@ -106,6 +114,8 @@ public class WineActivity extends Activity
         WindowInsetsController insets = getWindow().getDecorView().getWindowInsetsController();
         insets.hide( WindowInsets.Type.systemBars() );
         insets.setSystemBarsBehavior( WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE );
+        getWindow().setSoftInputMode( WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING |
+                                      WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN );
         request_refresh_rate( getIntent().getIntExtra( "refresh_rate", 0 ) );
 
         new Thread( new Runnable() { public void run() { loadWine(); }} ).start();
@@ -443,6 +453,128 @@ public class WineActivity extends Activity
     {
         if (pads != null && pads.motion_event( event )) return true;
         return super.dispatchGenericMotionEvent( event );
+    }
+
+    @Override
+    public boolean dispatchTouchEvent( MotionEvent event )
+    {
+        screen_keyboard.touched( event );
+        return super.dispatchTouchEvent( event );
+    }
+
+    /* for programs that show no text cursor over their text fields */
+    protected void show_screen_keyboard() { screen_keyboard.show(); }
+
+    // The system's keyboard. A touch opens it where the program shows the text cursor, the one sign of a text
+    // field that programs drawing their own controls give as well
+
+    private class ScreenKeyboard implements View.OnApplyWindowInsetsListener
+    {
+        private static final long CURSOR_MILLIS = 500;
+        private static final float FIELD_DP = 48;
+
+        private boolean text_cursor;
+        private boolean wanted;    // while false Android finds no text field, and keys take no way through the keyboard
+        private boolean by_touch;
+        private boolean visible;
+        private long touch_time = -CURSOR_MILLIS;
+        private float touch_y;
+
+        public void touched( MotionEvent event )
+        {
+            if (!event.isFromSource( InputDevice.SOURCE_TOUCHSCREEN )) return;
+            if (event.getActionMasked() != MotionEvent.ACTION_UP || top_view == null) return;
+            touch_time = SystemClock.uptimeMillis();
+            touch_y = event.getY() - top_view.getTranslationY();
+            follow_cursor();
+        }
+
+        /* it reaches Android after the touch that moved it */
+        public void cursor_changed( int id )
+        {
+            text_cursor = id == PointerIcon.TYPE_TEXT;
+            if (SystemClock.uptimeMillis() - touch_time < CURSOR_MILLIS) follow_cursor();
+        }
+
+        private void follow_cursor()
+        {
+            if (text_cursor)
+            {
+                if (wanted && visible) return;
+                show();
+                by_touch = true;
+            }
+            else if (by_touch) hide();
+        }
+
+        public void show()
+        {
+            View view = text_view();
+            if (view == null) return;
+            wanted = true;
+            by_touch = false;
+            view.requestFocus();
+            manager().restartInput( view );
+            manager().showSoftInput( view, 0 );
+        }
+
+        private void hide()
+        {
+            View view = text_view();
+            if (view != null) manager().hideSoftInputFromWindow( view.getWindowToken(), 0 );
+            closed();
+        }
+
+        private void closed()
+        {
+            wanted = by_touch = false;
+            if (text_view() != null) manager().restartInput( text_view() );
+        }
+
+        private View text_view()
+        {
+            if (getCurrentFocus() instanceof WineView) return getCurrentFocus();
+            return desktop_window == null ? null : desktop_window.window_group.get_content_view();
+        }
+
+        private InputMethodManager manager() { return getSystemService( InputMethodManager.class ); }
+
+        public InputConnection connect( WineView view, EditorInfo info )
+        {
+            if (!wanted) return null;
+            info.inputType = InputType.TYPE_NULL;  // no words held back for suggestions: the program wants keys
+            info.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN;
+            return new BaseInputConnection( view, false )
+            {
+                @Override
+                public boolean deleteSurroundingText( int before, int after )
+                {
+                    for (int i = 0; i < before; i++) press( KeyEvent.KEYCODE_DEL );
+                    for (int i = 0; i < after; i++) press( KeyEvent.KEYCODE_FORWARD_DEL );
+                    return true;
+                }
+
+                private void press( int key )
+                {
+                    sendKeyEvent( new KeyEvent( KeyEvent.ACTION_DOWN, key ));
+                    sendKeyEvent( new KeyEvent( KeyEvent.ACTION_UP, key ));
+                }
+            };
+        }
+
+        /* moves the picture up as far as the touched place needs to stay above the keyboard */
+        @Override
+        public WindowInsets onApplyWindowInsets( View view, WindowInsets insets )
+        {
+            boolean was_visible = visible;
+            visible = insets.isVisible( WindowInsets.Type.ime() );
+            int height = insets.getInsets( WindowInsets.Type.ime() ).bottom;
+            float field = touch_y + FIELD_DP * getResources().getDisplayMetrics().density;
+            float covered = field - (view.getHeight() - height);
+            view.setTranslationY( visible ? -Math.max( 0, Math.min( covered, height )) : 0 );
+            if (was_visible && !visible) closed();
+            return insets;
+        }
     }
 
     @Override
@@ -1029,6 +1161,18 @@ public class WineActivity extends Activity
         }
 
         @Override
+        public boolean onCheckIsTextEditor()
+        {
+            return screen_keyboard.wanted;
+        }
+
+        @Override
+        public InputConnection onCreateInputConnection( EditorInfo info )
+        {
+            return screen_keyboard.connect( this, info );
+        }
+
+        @Override
         public void onSurfaceTextureAvailable( SurfaceTexture surftex, int width, int height )
         {
             Log.i( LOGTAG, String.format( "onSurfaceTextureAvailable win %08x %dx%d", window.hwnd, width, height ));
@@ -1109,6 +1253,12 @@ public class WineActivity extends Activity
             Log.i( LOGTAG, String.format( "view key event win %08x action %d keycode %d (%s)",
                                           window.hwnd, event.getAction(), event.getKeyCode(),
                                           KeyEvent.keyCodeToString( event.getKeyCode() )));;
+            if (event.getAction() == KeyEvent.ACTION_MULTIPLE && event.getCharacters() != null)
+            {
+                for (char c : event.getCharacters().toCharArray())
+                    wine_keyboard_event( window.hwnd, KeyEvent.ACTION_MULTIPLE, c, event.getMetaState() );
+                return true;
+            }
             boolean ret = wine_keyboard_event( window.hwnd, event.getAction(), event.getKeyCode(),
                                                event.getMetaState() );
             if (!ret) ret = super.dispatchKeyEvent(event);
@@ -1173,6 +1323,7 @@ public class WineActivity extends Activity
     {
         Log.i( LOGTAG, "create desktop view ");
         setContentView( top_view = new TopView( this ));
+        top_view.setOnApplyWindowInsetsListener( screen_keyboard );
         top_view.setBackgroundColor( Color.BLACK );  // around a desktop of another shape
         hide_progress();
         wine_config_changed( desktop_dpi() );
@@ -1226,6 +1377,7 @@ public class WineActivity extends Activity
             current_cursor = PointerIcon.create( bitmap, hotspotx, hotspoty );
         }
         else current_cursor = PointerIcon.getSystemIcon( this, id );
+        screen_keyboard.cursor_changed( id );
     }
 
     public void window_pos_changed( int hwnd, int flags, int insert_after, int owner, int style,
