@@ -33,6 +33,7 @@
 #include "filedlgbrowser.h"
 
 #include "wine/debug.h"
+#include "wine/filerequest.h"
 #include "wine/list.h"
 
 #define IDC_NAV_TOOLBAR      200
@@ -126,6 +127,7 @@ typedef struct FileDialogImpl {
     LPWSTR set_filename;
     LPWSTR default_ext;
     LPWSTR custom_title;
+    BOOL title_set;
     LPWSTR custom_okbutton;
     LPWSTR custom_cancelbutton;
     LPWSTR custom_filenamelabel;
@@ -2369,6 +2371,160 @@ static INT_PTR CALLBACK itemdlg_dlgproc(HWND hwnd, UINT umessage, WPARAM wparam,
     return FALSE;
 }
 
+/**************************************************************************
+ * Asking the program that started Wine.
+ */
+static LPWSTR get_request_folder(FileDialogImpl *This)
+{
+    IShellItem *psi = This->psi_setfolder ? This->psi_setfolder : This->psi_defaultfolder;
+    WCHAR desktop[MAX_PATH];
+    LPWSTR folder;
+
+    if(!psi || FAILED(IShellItem_GetDisplayName(psi, SIGDN_FILESYSPATH, &folder)))
+        return NULL;
+
+    /* The desktop is the default when the program names no folder. */
+    if(!This->psi_setfolder && SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, desktop)) &&
+       !lstrcmpiW(folder, desktop))
+    {
+        CoTaskMemFree(folder);
+        return NULL;
+    }
+    return folder;
+}
+
+static HRESULT set_results(FileDialogImpl *This, const struct file_request_choice *choice)
+{
+    const WCHAR *path = choice->paths;
+    IShellFolder *psf_desktop;
+    LPITEMIDLIST *pidla;
+    WCHAR *folder;
+    HRESULT hr;
+    UINT i;
+
+    if(!(pidla = calloc(choice->path_count, sizeof(*pidla))))
+        return E_OUTOFMEMORY;
+    for(i = 0; i < choice->path_count; i++, path += lstrlenW(path) + 1)
+        pidla[i] = SHSimpleIDListFromPath(path);
+
+    if(This->psia_results)
+    {
+        IShellItemArray_Release(This->psia_results);
+        This->psia_results = NULL;
+    }
+    hr = SHGetDesktopFolder(&psf_desktop);
+    if(SUCCEEDED(hr))
+    {
+        hr = SHCreateShellItemArray(NULL, psf_desktop, choice->path_count, (PCUITEMID_CHILD_ARRAY)pidla,
+                                    &This->psia_results);
+        IShellFolder_Release(psf_desktop);
+    }
+    for(i = 0; i < choice->path_count; i++)
+        ILFree(pidla[i]);
+    free(pidla);
+    if(FAILED(hr))
+        return hr;
+
+    if(This->psia_selection)
+        IShellItemArray_Release(This->psia_selection);
+    This->psia_selection = This->psia_results;
+    IShellItemArray_AddRef(This->psia_selection);
+    fill_filename_from_selection(This);
+
+    if((folder = StrDupW(choice->paths)))
+    {
+        if(This->psi_folder)
+        {
+            IShellItem_Release(This->psi_folder);
+            This->psi_folder = NULL;
+        }
+        PathRemoveFileSpecW(folder);
+        SHCreateItemFromParsingName(folder, NULL, &IID_IShellItem, (void**)&This->psi_folder);
+        LocalFree(folder);
+    }
+    return S_OK;
+}
+
+/* Returns FALSE when a dialog has to be shown. */
+static BOOL request_items(FileDialogImpl *This, HWND parent, HRESULT *ret)
+{
+    struct file_request_filter *filters = NULL;
+    struct file_request request = { 0 };
+    enum file_request_result result;
+    struct file_request_choice choice;
+    LPWSTR folder;
+    UINT i;
+
+    if(!__wine_can_ask_for_files())
+        return FALSE;
+    /* The program's own controls can only be shown in a dialog. */
+    if(!list_empty(&This->cctrls) || This->hmenu_opendropdown)
+        return FALSE;
+
+    if(This->filterspec_count)
+    {
+        if(!(filters = calloc(This->filterspec_count, sizeof(*filters))))
+            return FALSE;
+        for(i = 0; i < This->filterspec_count; i++)
+        {
+            filters[i].name = This->filterspecs[i].pszName;
+            filters[i].spec = This->filterspecs[i].pszSpec ? This->filterspecs[i].pszSpec : L"*";
+        }
+    }
+
+    if(This->options & FOS_PICKFOLDERS)
+        request.kind = FILE_REQUEST_FOLDER;
+    else
+        request.kind = This->dlg_type == ITEMDLG_TYPE_SAVE ? FILE_REQUEST_SAVE : FILE_REQUEST_OPEN;
+    request.flags = FILE_REQUEST_FILTER_EXT;
+    if(request.kind == FILE_REQUEST_SAVE)
+    {
+        if(This->options & FOS_OVERWRITEPROMPT)
+            request.flags |= FILE_REQUEST_ASK_REPLACE;
+        request.name = This->set_filename;
+        request.extension = This->default_ext;
+    }
+    else
+    {
+        if(This->options & FOS_ALLOWMULTISELECT)
+            request.flags |= FILE_REQUEST_SEVERAL;
+        if(This->options & FOS_FILEMUSTEXIST)
+            request.flags |= FILE_REQUEST_MUST_EXIST;
+        else if(This->options & FOS_CREATEPROMPT)
+            request.flags |= FILE_REQUEST_ASK_CREATE;
+    }
+    request.title = This->title_set ? This->custom_title : NULL;
+    request.folder = folder = get_request_folder(This);
+    request.filters = filters;
+    request.filter_count = This->filterspec_count;
+
+    do
+    {
+        request.filter = This->filetypeindex;
+        *ret = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        result = __wine_ask_for_files(parent, &request, &choice);
+        if(result != FILE_REQUEST_CHOSEN)
+            break;
+
+        if(This->filterspec_count)
+        {
+            if(This->filetypeindex != choice.filter)
+            {
+                This->filetypeindex = choice.filter;
+                set_current_filter(This, This->filterspecs[choice.filter].pszSpec);
+            }
+            events_OnTypeChange(This);
+        }
+        *ret = set_results(This, &choice);
+        HeapFree(GetProcessHeap(), 0, choice.paths);
+        /* A program that refuses the choice is asked for again, as a dialog would stay open. */
+    } while(SUCCEEDED(*ret) && (*ret = events_OnFileOk(This)) == S_FALSE);
+
+    CoTaskMemFree(folder);
+    free(filters);
+    return result != FILE_REQUEST_UNANSWERED;
+}
+
 static HRESULT create_dialog(FileDialogImpl *This, HWND parent)
 {
     ULONG_PTR ctx_cookie = 0;
@@ -2527,9 +2683,13 @@ static ULONG WINAPI IFileDialog2_fnRelease(IFileDialog2 *iface)
 static HRESULT WINAPI IFileDialog2_fnShow(IFileDialog2 *iface, HWND hwndOwner)
 {
     FileDialogImpl *This = impl_from_IFileDialog2(iface);
+    HRESULT hr;
     TRACE("%p (%p)\n", iface, hwndOwner);
 
     This->opendropdown_has_selection = FALSE;
+
+    if(!This->dlg_hwnd && request_items(This, hwndOwner, &hr))
+        return hr;
 
     return create_dialog(This, hwndOwner);
 }
@@ -2683,6 +2843,7 @@ static HRESULT WINAPI IFileDialog2_fnSetOptions(IFileDialog2 *iface, FILEOPENDIA
         WCHAR buf[30];
         LoadStringW(COMDLG32_hInstance, IDS_SELECT_FOLDER, buf, ARRAY_SIZE(buf));
         IFileDialog2_SetTitle(iface, buf);
+        This->title_set = FALSE;
     }
 
     This->options = fos;
@@ -2809,6 +2970,7 @@ static HRESULT WINAPI IFileDialog2_fnSetTitle(IFileDialog2 *iface, LPCWSTR pszTi
 
     LocalFree(This->custom_title);
     This->custom_title = StrDupW(pszTitle);
+    This->title_set = TRUE;
     update_control_text(This);
 
     return S_OK;
