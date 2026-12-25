@@ -949,8 +949,11 @@ static const WCHAR *get_cpu_dll_name(void)
     size = sizeof(buffer) - sizeof(WCHAR);
     if (!NtQueryValueKey( key, &nameW, KeyValuePartialInformation, buffer, size, &size ) && info->Type == REG_SZ)
     {
+        const WCHAR *name = (WCHAR *)info->Data;
+
         ((WCHAR *)info->Data)[info->DataLength / sizeof(WCHAR)] = 0;
-        ret = (WCHAR *)info->Data;
+        /* a prefix made on x86-64 keeps the choice of its wine.inf, which only works there */
+        if (native_machine != IMAGE_FILE_MACHINE_ARM64 || wcsicmp( name, L"wow64cpu.dll" )) ret = name;
     }
     NtClose( key );
     return ret;
