@@ -151,6 +151,12 @@ public class WineActivity extends Activity
         return size != null ? size : window.width() + "x" + window.height();
     }
 
+    /* the desktop's scale: 100% at a size of its own, which the activity scales to the window */
+    protected int desktop_dpi()
+    {
+        return getIntent().hasExtra( "desktop_size" ) ? 96 : getResources().getConfiguration().densityDpi;
+    }
+
     /* the first program, started with the environment set here once Wine's side of the activity is up */
     protected String[] start_command( String loader, String desktop )
     {
@@ -1169,7 +1175,7 @@ public class WineActivity extends Activity
         setContentView( top_view = new TopView( this ));
         top_view.setBackgroundColor( Color.BLACK );  // around a desktop of another shape
         hide_progress();
-        wine_config_changed( getResources().getConfiguration().densityDpi );
+        wine_config_changed( desktop_dpi() );
     }
 
     public void create_window( int hwnd, boolean is_desktop, int parent )
