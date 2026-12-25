@@ -403,6 +403,20 @@ static void restore_context( struct thread_data *data, const CONTEXT *context, u
 }
 
 
+/**********************************************************************
+ *		ring_emulator_doorbell
+ *
+ * Another process may have changed memory while this thread was interrupted. Have the emulator look at the cross-process
+ * work before it runs more of its translated code.
+ */
+static void ring_emulator_doorbell( struct thread_data *data )
+{
+    CHPE_V2_CPU_AREA_INFO *cpu_area = data->teb ? data->teb->ChpeV2CpuAreaInfo : NULL;
+
+    if (cpu_area && cpu_area->SuspendDoorbell) *cpu_area->SuspendDoorbell = -1;
+}
+
+
 /***********************************************************************
  *           signal_set_full_context
  */
@@ -421,6 +435,7 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
         *cpu_area->SuspendDoorbell = 0;
         arm64_data->suspend_pending = FALSE;
         wait_suspend( context );
+        ring_emulator_doorbell( data );
         status = NtSetContextThread( GetCurrentThread(), context );
         pthread_sigmask( SIG_SETMASK, &old_set, NULL );
     }
@@ -1580,12 +1595,14 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
             *chpe->SuspendDoorbell = -1;
             arm64_thread_data( data )->suspend_pending = TRUE;
         }
+        else ring_emulator_doorbell( data );
     }
     else if (is_inside_syscall( data, SP_sig(sigcontext) ))
     {
         context.ContextFlags = CONTEXT_FULL | CONTEXT_ARM64_X18 | CONTEXT_EXCEPTION_REQUEST;
         NtGetContextThread( GetCurrentThread(), &context );
         wait_suspend( &context );
+        ring_emulator_doorbell( data );
         NtSetContextThread( GetCurrentThread(), &context );
     }
     else
@@ -1593,6 +1610,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         save_context( &context, sigcontext );
         context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
         wait_suspend( &context );
+        ring_emulator_doorbell( data );
         restore_context( data, &context, sigcontext );
         return;
     }

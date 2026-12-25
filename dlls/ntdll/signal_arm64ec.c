@@ -85,6 +85,8 @@ static inline BOOL is_valid_arm64ec_frame( ULONG_PTR frame )
             frame <= get_arm64ec_cpu_area()->EmulatorStackBase);
 }
 
+void WINAPI ProcessPendingCrossProcessEmulatorWork(void);
+
 static inline BOOL enter_syscall_callback(void)
 {
     if (get_arm64ec_cpu_area()->InSyscallCallback) return FALSE;
@@ -95,6 +97,7 @@ static inline BOOL enter_syscall_callback(void)
 static inline void leave_syscall_callback(void)
 {
     CHPE_V2_CPU_AREA_INFO *cpu_area = get_arm64ec_cpu_area();
+    volatile BOOL continued = FALSE;
     CONTEXT ctx;
 
     cpu_area->InSyscallCallback = 0;
@@ -102,7 +105,16 @@ static inline void leave_syscall_callback(void)
     if (!cpu_area->InSimulation && cpu_area->SuspendDoorbell && *cpu_area->SuspendDoorbell)
     {
         RtlCaptureContext( &ctx );
-        if (*cpu_area->SuspendDoorbell) NtContinue( &ctx, FALSE );
+        if (!continued)
+        {
+            /* a pending suspend happens in NtContinue */
+            continued = TRUE;
+            *cpu_area->SuspendDoorbell = 0;
+            NtContinue( &ctx, FALSE );
+        }
+        cpu_area->InSyscallCallback = 1;
+        ProcessPendingCrossProcessEmulatorWork();
+        cpu_area->InSyscallCallback = 0;
     }
 }
 
