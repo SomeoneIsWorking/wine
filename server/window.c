@@ -323,6 +323,17 @@ static struct ratio get_window_dpi( struct window *win )
     return dpi;
 }
 
+/* tell clients that the windows a point is in may be others now */
+static void window_moved( struct window *win )
+{
+    if (!win->is_linked && !is_desktop_window( win )) return;
+    SHARED_WRITE_BEGIN( win->desktop->shared, desktop_shm_t )
+    {
+        shared->windows_serial++;
+    }
+    SHARED_WRITE_END;
+}
+
 /* link a window at the right place in the siblings list */
 static int link_window( struct window *win, struct window *previous )
 {
@@ -379,6 +390,7 @@ static int link_window( struct window *win, struct window *previous )
     }
 
     win->is_linked = 1;
+    window_moved( win );
     return old_prev != win->entry.prev;
 }
 
@@ -394,6 +406,7 @@ static void set_window_monitor_dpi( struct window *win )
         shared->raw_dpi = info->raw_dpi;
     }
     SHARED_WRITE_END;
+    window_moved( win );
 }
 
 /* attach or detach the parent window thread input if necessary */
@@ -438,12 +451,14 @@ static int set_parent_window( struct window *win, struct window *parent )
             shared->raw_dpi     = parent->shared->raw_dpi;
         }
         SHARED_WRITE_END;
+        window_moved( win );
 
         if (win->paint_flags & (PAINT_HAS_PIXEL_FORMAT | PAINT_PIXEL_FORMAT_CHILD))
             update_pixel_format_flags( win );
     }
     else  /* move it to parent unlinked list */
     {
+        window_moved( win );
         list_remove( &win->entry );  /* unlink it from the previous location */
         list_add_head( &win->parent->unlinked, &win->entry );
         win->is_linked = 0;
@@ -1956,6 +1971,7 @@ static void set_window_pos( struct window *win, struct window *previous,
     if (!(swp_flags & SWP_NOZORDER) && win->parent) zorder_changed |= link_window( win, previous );
     if (swp_flags & SWP_SHOWWINDOW) win->style |= WS_VISIBLE;
     else if (swp_flags & SWP_HIDEWINDOW) win->style &= ~WS_VISIBLE;
+    window_moved( win );
 
     /* update window monitor dpi for toplevel windows */
     if (is_toplevel( win )) set_window_monitor_dpi( win );
@@ -2114,6 +2130,7 @@ static void set_window_region( struct window *win, struct region *region, int re
 
     if (win->win_region) free_region( win->win_region );
     win->win_region = region;
+    window_moved( win );
 
     /* expose anything revealed by the change */
     if (old_vis_rgn && ((exposed_rgn = expose_window( win, &win->window_rect, old_vis_rgn, 0 ))))
@@ -2140,6 +2157,8 @@ void free_window_handle( struct window *win )
     struct window *child, *next;
 
     assert( win->handle );
+
+    window_moved( win );
 
     /* hide the window */
     if (is_visible(win))
@@ -2447,6 +2466,7 @@ DECL_HANDLER(init_window_info)
     if (!(win = get_window( req->handle ))) return;
     win->style = req->style;
     win->ex_style = req->ex_style;
+    window_moved( win );
 
     /* changing window style triggers a non-client paint */
     win->paint_flags |= PAINT_NONCLIENT;
@@ -2515,6 +2535,7 @@ DECL_HANDLER(set_window_info)
         }
     }
     SHARED_WRITE_END;
+    if (req->offset == GWL_STYLE || req->offset == GWL_EXSTYLE) window_moved( win );
 }
 
 

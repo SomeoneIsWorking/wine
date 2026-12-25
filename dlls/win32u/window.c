@@ -2851,6 +2851,61 @@ static HWND *list_children_from_point( HWND hwnd, POINT pt, struct ratio dpi )
     return NULL;
 }
 
+static UINT64 get_windows_serial(void)
+{
+    struct object_lock lock = OBJECT_LOCK_INIT;
+    const desktop_shm_t *desktop_shm;
+    UINT64 serial = 0;
+    NTSTATUS status;
+
+    while ((status = get_shared_desktop( &lock, &desktop_shm )) == STATUS_PENDING)
+        serial = desktop_shm->windows_serial;
+
+    return status ? 0 : serial;
+}
+
+/***********************************************************************
+ *           list_windows_from_point
+ *
+ * list_children_from_point for the desktop window, which asks the server only when a window or the point changed.
+ */
+static HWND *list_windows_from_point( HWND desktop, POINT pt, struct ratio dpi )
+{
+    static __thread struct
+    {
+        UINT64 serial;
+        HWND desktop;
+        POINT pt;
+        struct ratio dpi;
+        UINT count;
+        HWND list[8];
+    } last;
+    UINT64 serial = get_windows_serial();
+    HWND *list;
+    UINT count;
+
+    if (serial && serial == last.serial && desktop == last.desktop && pt.x == last.pt.x && pt.y == last.pt.y &&
+        dpi.num == last.dpi.num && dpi.den == last.dpi.den)
+    {
+        if ((list = malloc( (last.count + 1) * sizeof(*list) )))
+            memcpy( list, last.list, (last.count + 1) * sizeof(*list) );
+        return list;
+    }
+
+    last.serial = 0;
+    if (!(list = list_children_from_point( desktop, pt, dpi ))) return NULL;
+    for (count = 0; list[count]; count++) {}
+    if (count >= ARRAY_SIZE(last.list)) return list;
+
+    last.serial  = serial;
+    last.desktop = desktop;
+    last.pt      = pt;
+    last.dpi     = dpi;
+    last.count   = count;
+    memcpy( last.list, list, (count + 1) * sizeof(*list) );
+    return list;
+}
+
 /***********************************************************************
  *           window_from_point
  *
@@ -2868,7 +2923,9 @@ HWND window_from_point( HWND hwnd, POINT pt, INT *hittest, BOOL send_nchittest )
 
     *hittest = HTNOWHERE;
 
-    if (!(list = list_children_from_point( hwnd, pt, dpi ))) return 0;
+    if (hwnd == get_desktop_window()) list = list_windows_from_point( hwnd, pt, dpi );
+    else list = list_children_from_point( hwnd, pt, dpi );
+    if (!list) return 0;
 
     /* now determine the hittest */
 

@@ -302,6 +302,7 @@ static bool desktop_init( struct object *obj, const void *init_data )
         memset( (void *)shared->keystate, 0, sizeof(shared->keystate) );
         shared->keystate_serial = 1;
         shared->monitor_serial = winstation->monitor_serial;
+        shared->windows_serial = 1;
     }
     SHARED_WRITE_END;
 

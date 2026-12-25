@@ -1030,6 +1030,7 @@ typedef volatile struct
     unsigned char        keystate[256];    /* asynchronous key state */
     unsigned __int64     monitor_serial;   /* winstation monitor update counter */
     unsigned __int64     keystate_serial;  /* keystate update counter */
+    unsigned __int64     windows_serial;   /* counter of changes to which windows a point is in */
 } desktop_shm_t;
 
 typedef volatile struct

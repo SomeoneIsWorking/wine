@@ -1014,6 +1014,7 @@ typedef volatile struct
     unsigned char        keystate[256];
     unsigned __int64     monitor_serial;
     unsigned __int64     keystate_serial;
+    unsigned __int64     windows_serial;
 } desktop_shm_t;
 
 typedef volatile struct
@@ -7199,6 +7200,6 @@ union generic_reply
     struct alpc_create_port_reply alpc_create_port_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 980
+#define SERVER_PROTOCOL_VERSION 981
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
