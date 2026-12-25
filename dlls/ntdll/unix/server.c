@@ -1699,6 +1699,7 @@ void server_init_process( struct thread_data *data )
             {
                 inproc_device_fd = wine_server_receive_fd( &handle );
                 assert( handle == reply->inproc_device );
+                init_inproc_device();
             }
         }
     }

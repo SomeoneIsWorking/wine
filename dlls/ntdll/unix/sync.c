@@ -63,6 +63,10 @@
 #ifdef HAVE_LINUX_NTSYNC_H
 # include <linux/ntsync.h>
 #endif
+#ifdef __linux__
+# include <sys/mman.h>
+# include <sys/stat.h>
+#endif
 
 #include "ntstatus.h"
 #include "windef.h"
@@ -71,6 +75,9 @@
 #include "wine/server.h"
 #include "wine/debug.h"
 #include "unix_private.h"
+#ifdef __linux__
+#include "wine/shm_sync.h"
+#endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(sync);
 
@@ -499,6 +506,475 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_
 
 #endif /* NTSYNC_IOC_EVENT_READ */
 
+static int get_inproc_alert_fd(void);
+
+#ifdef __linux__
+
+/* Objects in memory shared with the server (wine/shm_sync.h), where the kernel has no ntsync. The "fd" of an
+ * object is its index there. */
+static struct shm_sync *shm_arena;
+
+/* takes over the device fd if it is the shared memory */
+void init_inproc_device(void)
+{
+    struct stat st;
+    void *ptr;
+
+    if (fstat( inproc_device_fd, &st ) || !S_ISREG( st.st_mode )) return;
+    ptr = mmap( NULL, SHM_SYNC_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, inproc_device_fd, 0 );
+    if (ptr == MAP_FAILED)
+    {
+        ERR( "cannot map the shared synchronization objects: %s\n", strerror(errno) );
+        exit( 1 );  /* the server has no other way to wait for them */
+    }
+    shm_arena = ptr;
+}
+
+static NTSTATUS shm_release_semaphore( struct shm_sync *sync, ULONG count, ULONG *prev_count )
+{
+    uint64_t state;
+    uint32_t prev;
+
+    do
+    {
+        state = shm_sync_load( sync );
+        prev = shm_sync_low( state );
+        if (count > sync->max - prev) return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
+    } while (!shm_sync_cas( sync, &state, prev + count ));
+
+    if (count) shm_sync_wake( shm_arena, sync, count );
+    if (prev_count) *prev_count = prev;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS shm_pulse_event( struct shm_sync *sync, LONG *prev_state )
+{
+    int prev;
+
+    if (sync->type == SHM_SYNC_MANUAL_EVENT)
+    {
+        __atomic_add_fetch( &sync->pulses, 1, __ATOMIC_SEQ_CST );
+        prev = shm_sync_reset_event( sync );
+        shm_sync_wake( shm_arena, sync, INT_MAX );
+    }
+    /* one of the threads that wait takes it */
+    else if (shm_sync_has_waiters( sync )) prev = shm_sync_set_event( shm_arena, sync );
+    else prev = shm_sync_reset_event( sync );
+    if (prev_state) *prev_state = prev;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS shm_release_mutex( struct shm_sync *sync, LONG *prev_count )
+{
+    uint32_t count, tid = GetCurrentThreadId();
+    uint64_t state;
+
+    do
+    {
+        state = shm_sync_load( sync );
+        if (shm_sync_low( state ) != tid) return STATUS_MUTANT_NOT_OWNED;
+        count = shm_sync_high( state );
+    } while (!shm_sync_cas( sync, &state, count > 1 ? shm_sync_state( count - 1, tid ) : 0 ));
+
+    if (count == 1) shm_sync_wake( shm_arena, sync, 1 );
+    if (prev_count) *prev_count = 1 - count;
+    return STATUS_SUCCESS;
+}
+
+static void shm_query_mutex( struct shm_sync *sync, MUTANT_BASIC_INFORMATION *info )
+{
+    uint64_t state = shm_sync_load( sync );
+
+    info->AbandonedState = shm_sync_high( state ) == SHM_SYNC_ABANDONED;
+    info->OwnedByCaller  = shm_sync_low( state ) == GetCurrentThreadId();
+    info->CurrentCount   = info->AbandonedState ? 1 : 1 - shm_sync_high( state );
+}
+
+/* whether a wait of this thread for an object in this state is over, and the state that it leaves */
+static BOOL shm_can_take( const struct shm_sync *sync, uint64_t state, uint32_t tid, uint64_t *next, BOOL *abandoned )
+{
+    uint32_t low = shm_sync_low( state ), high = shm_sync_high( state );
+
+    switch (sync->type)
+    {
+    case SHM_SYNC_AUTO_EVENT:
+        *next = 0;
+        return low;
+    case SHM_SYNC_MANUAL_EVENT:
+        *next = state;
+        return low;
+    case SHM_SYNC_SEMAPHORE:
+        *next = low - 1;
+        return low;
+    case SHM_SYNC_MUTEX:
+        if (low && (low != tid || high == INT_MAX)) return FALSE;
+        if (high == SHM_SYNC_ABANDONED)
+        {
+            *abandoned = TRUE;
+            high = 0;
+        }
+        *next = shm_sync_state( high + 1, tid );
+        return TRUE;
+    }
+    assert( 0 );
+    return FALSE;
+}
+
+/* seen is the state in which the object could not be taken */
+static BOOL shm_try_take( struct shm_sync *sync, uint32_t tid, uint64_t *seen, BOOL *abandoned )
+{
+    uint64_t next;
+
+    for (;;)
+    {
+        *abandoned = FALSE;
+        *seen = shm_sync_load( sync );
+        if (!shm_can_take( sync, *seen, tid, &next, abandoned )) return FALSE;
+        if (next == *seen || shm_sync_cas( sync, seen, next )) return TRUE;
+    }
+}
+
+/* Takes all objects or none. Signals are blocked while objects are locked: a thread suspended there would
+ * leave all others spinning. */
+static BOOL shm_try_take_all( struct shm_sync **syncs, const int *order, DWORD count, uint32_t tid, BOOL *abandoned )
+{
+    uint64_t states[MAXIMUM_WAIT_OBJECTS], next[MAXIMUM_WAIT_OBJECTS];
+    BOOL dead, taken = TRUE;
+    sigset_t sigset;
+    DWORD i, locked;
+
+    *abandoned = FALSE;
+    for (i = 0; i < count; i++)
+        if (!shm_can_take( syncs[i], shm_sync_load( syncs[i] ), tid, &next[i], &dead )) return FALSE;
+
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
+    for (locked = 0; taken && locked < count; locked++)
+    {
+        struct shm_sync *sync = syncs[order[locked]];
+
+        do states[locked] = shm_sync_load( sync );
+        while (!shm_sync_cas( sync, &states[locked], states[locked] | SHM_SYNC_LOCKED ));
+        dead = FALSE;
+        taken = shm_can_take( sync, states[locked], tid, &next[locked], &dead );
+        if (dead) *abandoned = TRUE;
+    }
+    for (i = 0; i < locked; i++)
+        __atomic_store_n( &syncs[order[i]]->state, taken ? next[i] : states[i], __ATOMIC_SEQ_CST );
+    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+    return taken;
+}
+
+/* returns FALSE once the time is over; end is NULL without a limit */
+static BOOL shm_sleep( uint32_t *addr, uint32_t value, const struct timespec *end, BOOL realtime )
+{
+    int op = FUTEX_WAIT_BITSET | (realtime ? FUTEX_CLOCK_REALTIME : 0);
+
+    return !syscall( __NR_futex, addr, op, value, end, NULL, FUTEX_BITSET_MATCH_ANY ) || errno != ETIMEDOUT;
+}
+
+/* announces the thread, by its alert object, to one object; FALSE if that has no free block */
+static BOOL shm_add_block( struct shm_sync *sync, uint32_t block )
+{
+    unsigned int i;
+
+    for (i = 0; i < SHM_SYNC_BLOCKS; i++)
+    {
+        uint32_t none = 0;
+        if (__atomic_compare_exchange_n( &sync->blocks[i], &none, block, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void shm_remove_block( struct shm_sync *sync, uint32_t block )
+{
+    unsigned int i;
+
+    for (i = 0; i < SHM_SYNC_BLOCKS; i++)
+    {
+        uint32_t value = block;
+        if (__atomic_compare_exchange_n( &sync->blocks[i], &value, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST )) return;
+    }
+}
+
+static NTSTATUS shm_wait_one( struct shm_sync *sync, uint32_t tid, const struct timespec *end, BOOL realtime )
+{
+    uint32_t pulses = __atomic_load_n( &sync->pulses, __ATOMIC_SEQ_CST );
+    BOOL abandoned = FALSE, in_time = TRUE;
+    NTSTATUS ret = STATUS_TIMEOUT;
+    uint64_t seen;
+
+    __atomic_add_fetch( &sync->waiters, 1, __ATOMIC_SEQ_CST );
+    for (;;)
+    {
+        if (shm_try_take( sync, tid, &seen, &abandoned ))
+        {
+            ret = abandoned ? STATUS_ABANDONED : STATUS_SUCCESS;
+            break;
+        }
+        if (__atomic_load_n( &sync->pulses, __ATOMIC_SEQ_CST ) != pulses)
+        {
+            ret = STATUS_SUCCESS;
+            break;
+        }
+        if (!in_time) break;
+        in_time = shm_sleep( shm_sync_futex( sync ), shm_sync_low( seen ), end, realtime );
+    }
+    __atomic_sub_fetch( &sync->waiters, 1, __ATOMIC_SEQ_CST );
+    return ret;
+}
+
+/* The last of the objects is the thread's alert object if alert is set; it ends the wait without being taken.
+ * Returns count in that case. */
+static NTSTATUS shm_wait_several( struct shm_sync **syncs, const int *order, DWORD count, BOOL alert, BOOL all,
+                                  uint32_t block, uint32_t tid, const struct timespec *end, BOOL realtime )
+{
+    uint32_t pulses[MAXIMUM_WAIT_OBJECTS + 1], seq, *futex;
+    DWORD i, added, total = count + alert;
+    BOOL abandoned = FALSE, in_time = TRUE;
+    NTSTATUS ret = STATUS_TIMEOUT;
+    uint64_t seen;
+
+    for (i = 0; i < total; i++) pulses[i] = __atomic_load_n( &syncs[i]->pulses, __ATOMIC_SEQ_CST );
+
+    for (added = 0; block && added < total; added++) if (!shm_add_block( syncs[added], block )) break;
+    if (added < total)
+    {
+        while (added) shm_remove_block( syncs[--added], block );
+        for (i = 0; i < total; i++) __atomic_add_fetch( &syncs[i]->overflow, 1, __ATOMIC_SEQ_CST );
+        futex = &shm_arena->block_seq;
+    }
+    else futex = &shm_arena[block].block_seq;
+
+    for (;;)
+    {
+        seq = __atomic_load_n( futex, __ATOMIC_SEQ_CST );
+        if (all)
+        {
+            if (shm_try_take_all( syncs, order, count, tid, &abandoned ))
+            {
+                ret = abandoned ? STATUS_ABANDONED : STATUS_SUCCESS;
+                break;
+            }
+        }
+        else
+        {
+            for (i = 0; i < count; i++)
+            {
+                if (shm_try_take( syncs[i], tid, &seen, &abandoned )) break;
+                if (__atomic_load_n( &syncs[i]->pulses, __ATOMIC_SEQ_CST ) != pulses[i]) break;
+            }
+            if (i < count)
+            {
+                ret = (abandoned ? STATUS_ABANDONED : STATUS_SUCCESS) + i;
+                break;
+            }
+        }
+        if (alert && shm_sync_low( shm_sync_load( syncs[count] )))
+        {
+            ret = count;
+            break;
+        }
+        if (!in_time) break;
+        in_time = shm_sleep( futex, seq, end, realtime );
+    }
+
+    if (added) while (added) shm_remove_block( syncs[--added], block );
+    else for (i = 0; i < total; i++) __atomic_sub_fetch( &syncs[i]->overflow, 1, __ATOMIC_SEQ_CST );
+    return ret;
+}
+
+static NTSTATUS shm_wait( DWORD count, const int *objs, WAIT_TYPE type, int alert_fd, const LARGE_INTEGER *timeout )
+{
+    struct shm_sync *syncs[MAXIMUM_WAIT_OBJECTS + 1];
+    uint32_t tid = GetCurrentThreadId();
+    int order[MAXIMUM_WAIT_OBJECTS], block;
+    BOOL all = type == WaitAll && count > 1, realtime = FALSE, abandoned;
+    struct timespec ts, *end = &ts;
+    NTSTATUS ret;
+    DWORD i, j;
+
+    for (i = 0; i < count; i++) syncs[i] = &shm_arena[objs[i]];
+    if (alert_fd) syncs[count] = &shm_arena[alert_fd];
+
+    if (all)
+    {
+        /* locked in one order by every thread */
+        for (i = 0; i < count; i++)
+        {
+            for (j = i; j && objs[order[j - 1]] > objs[i]; j--) order[j] = order[j - 1];
+            order[j] = i;
+        }
+        for (i = 1; i < count; i++) if (objs[order[i]] == objs[order[i - 1]]) return STATUS_INVALID_PARAMETER_MIX;
+        if (shm_try_take_all( syncs, order, count, tid, &abandoned ))
+            return abandoned ? STATUS_ABANDONED : STATUS_SUCCESS;
+    }
+    else for (i = 0; i < count; i++)
+    {
+        uint64_t seen;
+        if (shm_try_take( syncs[i], tid, &seen, &abandoned ))
+            return (abandoned ? STATUS_ABANDONED : STATUS_SUCCESS) + i;
+    }
+
+    if (alert_fd && shm_sync_low( shm_sync_load( syncs[count] ))) ret = count;
+    else if (timeout && !timeout->QuadPart) return STATUS_TIMEOUT;
+    else
+    {
+        if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE) end = NULL;
+        else if (timeout->QuadPart < 0)
+        {
+            ULONGLONG when;
+            clock_gettime( CLOCK_MONOTONIC, &ts );
+            when = ts.tv_sec * (ULONGLONG)NSECPERSEC + ts.tv_nsec - timeout->QuadPart * 100;
+            ts.tv_sec  = when / NSECPERSEC;
+            ts.tv_nsec = when % NSECPERSEC;
+        }
+        else
+        {
+            LONGLONG when = timeout->QuadPart - SECS_1601_TO_1970 * TICKSPERSEC;
+            if (when < 0) when = 0;
+            ts.tv_sec  = when / TICKSPERSEC;
+            ts.tv_nsec = when % TICKSPERSEC * 100;
+            realtime   = TRUE;
+        }
+
+        if (count == 1 && !alert_fd) return shm_wait_one( syncs[0], tid, end, realtime );
+        block = alert_fd ? alert_fd : get_inproc_alert_fd();
+        ret = shm_wait_several( syncs, order, count, alert_fd > 0, all, block > 0 ? block : 0, tid, end, realtime );
+    }
+
+    if (alert_fd && ret == count)
+    {
+        static const LARGE_INTEGER now;
+        ret = server_wait( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, &now );
+        assert( ret == STATUS_USER_APC );
+    }
+    return ret;
+}
+
+static void close_inproc_fd( int fd )
+{
+    if (shm_arena) __atomic_sub_fetch( &shm_arena[fd].refs, 1, __ATOMIC_ACQ_REL );
+    else close( fd );
+}
+
+#else  /* __linux__ */
+
+void init_inproc_device(void)
+{
+}
+
+static void close_inproc_fd( int fd )
+{
+    close( fd );
+}
+
+#endif  /* __linux__ */
+
+void close_inproc_alert_fd( int fd )
+{
+    if (fd >= 0) close_inproc_fd( fd );
+}
+
+/* An operation on an object, in the shared memory or by the kernel's ntsync */
+
+static NTSTATUS release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
+{
+#ifdef __linux__
+    if (shm_arena) return shm_release_semaphore( &shm_arena[obj], count, prev_count );
+#endif
+    return linux_release_semaphore_obj( obj, count, prev_count );
+}
+
+static NTSTATUS query_semaphore_obj( int obj, SEMAPHORE_BASIC_INFORMATION *info )
+{
+#ifdef __linux__
+    if (shm_arena)
+    {
+        info->CurrentCount = shm_sync_low( shm_sync_load( &shm_arena[obj] ));
+        info->MaximumCount = shm_arena[obj].max;
+        return STATUS_SUCCESS;
+    }
+#endif
+    return linux_query_semaphore_obj( obj, info );
+}
+
+static NTSTATUS set_event_obj( int obj, LONG *prev_state )
+{
+#ifdef __linux__
+    if (shm_arena)
+    {
+        int prev = shm_sync_set_event( shm_arena, &shm_arena[obj] );
+        if (prev_state) *prev_state = prev;
+        return STATUS_SUCCESS;
+    }
+#endif
+    return linux_set_event_obj( obj, prev_state );
+}
+
+static NTSTATUS reset_event_obj( int obj, LONG *prev_state )
+{
+#ifdef __linux__
+    if (shm_arena)
+    {
+        int prev = shm_sync_reset_event( &shm_arena[obj] );
+        if (prev_state) *prev_state = prev;
+        return STATUS_SUCCESS;
+    }
+#endif
+    return linux_reset_event_obj( obj, prev_state );
+}
+
+static NTSTATUS pulse_event_obj( int obj, LONG *prev_state )
+{
+#ifdef __linux__
+    if (shm_arena) return shm_pulse_event( &shm_arena[obj], prev_state );
+#endif
+    return linux_pulse_event_obj( obj, prev_state );
+}
+
+static NTSTATUS query_event_obj( int obj, EVENT_BASIC_INFORMATION *info )
+{
+#ifdef __linux__
+    if (shm_arena)
+    {
+        info->EventType  = shm_arena[obj].type == SHM_SYNC_MANUAL_EVENT ? NotificationEvent : SynchronizationEvent;
+        info->EventState = shm_sync_low( shm_sync_load( &shm_arena[obj] ));
+        return STATUS_SUCCESS;
+    }
+#endif
+    return linux_query_event_obj( obj, info );
+}
+
+static NTSTATUS release_mutex_obj( int obj, LONG *prev_count )
+{
+#ifdef __linux__
+    if (shm_arena) return shm_release_mutex( &shm_arena[obj], prev_count );
+#endif
+    return linux_release_mutex_obj( obj, prev_count );
+}
+
+static NTSTATUS query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
+{
+#ifdef __linux__
+    if (shm_arena)
+    {
+        shm_query_mutex( &shm_arena[obj], info );
+        return STATUS_SUCCESS;
+    }
+#endif
+    return linux_query_mutex_obj( obj, info );
+}
+
+static NTSTATUS wait_objs( int device, DWORD count, const int *objs, WAIT_TYPE type,
+                           int alert_fd, const LARGE_INTEGER *timeout )
+{
+#ifdef __linux__
+    if (shm_arena) return shm_wait( count, objs, type, alert_fd, timeout );
+#endif
+    return linux_wait_objs( device, count, objs, type, alert_fd, timeout );
+}
+
 /* It's possible for synchronization primitives to remain alive even after being
  * closed, because a thread is still waiting on them. It's rare in practice, and
  * documented as being undefined behaviour by Microsoft, but it works, and some
@@ -634,7 +1110,7 @@ static void release_inproc_sync( struct inproc_sync *sync )
     LONG ref = InterlockedDecrement( &sync->refcount );
 
     assert( ref >= 0 );
-    if (!ref) close( fd );
+    if (!ref) close_inproc_fd( fd );
 }
 
 static struct inproc_sync *get_cached_inproc_sync( HANDLE handle )
@@ -675,8 +1151,12 @@ static NTSTATUS get_server_inproc_sync( HANDLE handle, struct inproc_sync *sync 
         {
             obj_handle_t fd_handle;
             sync->refcount = 1;
-            sync->fd = wine_server_receive_fd( &fd_handle );
-            assert( wine_server_ptr_handle(fd_handle) == handle );
+            if (reply->shm_index) sync->fd = reply->shm_index;
+            else
+            {
+                sync->fd = wine_server_receive_fd( &fd_handle );
+                assert( wine_server_ptr_handle(fd_handle) == handle );
+            }
             sync->access = reply->access;
             sync->type = reply->type;
             sync->closed = 0;
@@ -780,7 +1260,7 @@ static NTSTATUS inproc_release_semaphore( HANDLE handle, ULONG count, ULONG *pre
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_SEMAPHORE, SEMAPHORE_MODIFY_STATE, &stack, &sync ))) return ret;
-    ret = linux_release_semaphore_obj( sync->fd, count, prev_count );
+    ret = release_semaphore_obj( sync->fd, count, prev_count );
     release_inproc_sync( sync );
     return ret;
 }
@@ -792,7 +1272,7 @@ static NTSTATUS inproc_query_semaphore( HANDLE handle, SEMAPHORE_BASIC_INFORMATI
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_SEMAPHORE, SEMAPHORE_QUERY_STATE, &stack, &sync ))) return ret;
-    ret = linux_query_semaphore_obj( sync->fd, info );
+    ret = query_semaphore_obj( sync->fd, info );
     release_inproc_sync( sync );
     return ret;
 }
@@ -804,7 +1284,7 @@ static NTSTATUS inproc_set_event( HANDLE handle, LONG *prev_state )
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
-    ret = linux_set_event_obj( sync->fd, prev_state );
+    ret = set_event_obj( sync->fd, prev_state );
     release_inproc_sync( sync );
     return ret;
 }
@@ -816,7 +1296,7 @@ static NTSTATUS inproc_reset_event( HANDLE handle, LONG *prev_state )
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
-    ret = linux_reset_event_obj( sync->fd, prev_state );
+    ret = reset_event_obj( sync->fd, prev_state );
     release_inproc_sync( sync );
     return ret;
 }
@@ -828,7 +1308,7 @@ static NTSTATUS inproc_pulse_event( HANDLE handle, LONG *prev_state )
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
-    ret = linux_pulse_event_obj( sync->fd, prev_state );
+    ret = pulse_event_obj( sync->fd, prev_state );
     release_inproc_sync( sync );
     return ret;
 }
@@ -840,7 +1320,7 @@ static NTSTATUS inproc_query_event( HANDLE handle, EVENT_BASIC_INFORMATION *info
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_QUERY_STATE, &stack, &sync ))) return ret;
-    ret = linux_query_event_obj( sync->fd, info );
+    ret = query_event_obj( sync->fd, info );
     release_inproc_sync( sync );
     return ret;
 }
@@ -852,7 +1332,7 @@ static NTSTATUS inproc_release_mutex( HANDLE handle, LONG *prev_count )
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_MUTEX, 0, &stack, &sync ))) return ret;
-    ret = linux_release_mutex_obj( sync->fd, prev_count );
+    ret = release_mutex_obj( sync->fd, prev_count );
     release_inproc_sync( sync );
     return ret;
 }
@@ -864,7 +1344,7 @@ static NTSTATUS inproc_query_mutex( HANDLE handle, MUTANT_BASIC_INFORMATION *inf
 
     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
     if ((ret = get_inproc_sync( handle, INPROC_SYNC_MUTEX, MUTANT_QUERY_STATE, &stack, &sync ))) return ret;
-    ret = linux_query_mutex_obj( sync->fd, info );
+    ret = query_mutex_obj( sync->fd, info );
     release_inproc_sync( sync );
     return ret;
 }
@@ -884,8 +1364,12 @@ static int get_inproc_alert_fd(void)
         {
             if (!server_call_unlocked( req ))
             {
-                data->alert_fd = fd = wine_server_receive_fd( &token );
-                assert( token == reply->handle );
+                if (reply->shm_index) data->alert_fd = fd = reply->shm_index;
+                else
+                {
+                    data->alert_fd = fd = wine_server_receive_fd( &token );
+                    assert( token == reply->handle );
+                }
             }
         }
         SERVER_END_REQ;
@@ -918,7 +1402,7 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
     }
 
     if (alertable) alert_fd = get_inproc_alert_fd();
-    ret = linux_wait_objs( inproc_device_fd, count, objs, type, alert_fd, timeout );
+    ret = wait_objs( inproc_device_fd, count, objs, type, alert_fd, timeout );
 
     while (count--) release_inproc_sync( syncs[count] );
     return ret;
@@ -940,16 +1424,16 @@ static NTSTATUS inproc_signal_and_wait( HANDLE signal, HANDLE wait,
 
     switch (signal_sync->type)
     {
-    case INPROC_SYNC_EVENT:     ret = linux_set_event_obj( signal_sync->fd, NULL ); break;
-    case INPROC_SYNC_MUTEX:     ret = linux_release_mutex_obj( signal_sync->fd, NULL ); break;
-    case INPROC_SYNC_SEMAPHORE: ret = linux_release_semaphore_obj( signal_sync->fd, 1, NULL ); break;
+    case INPROC_SYNC_EVENT:     ret = set_event_obj( signal_sync->fd, NULL ); break;
+    case INPROC_SYNC_MUTEX:     ret = release_mutex_obj( signal_sync->fd, NULL ); break;
+    case INPROC_SYNC_SEMAPHORE: ret = release_semaphore_obj( signal_sync->fd, 1, NULL ); break;
     default: assert( 0 ); break;
     }
 
     if (!ret)
     {
         if (alertable) alert_fd = get_inproc_alert_fd();
-        ret = linux_wait_objs( inproc_device_fd, 1, &wait_sync->fd, WaitAny, alert_fd, timeout );
+        ret = wait_objs( inproc_device_fd, 1, &wait_sync->fd, WaitAny, alert_fd, timeout );
     }
 
     release_inproc_sync( wait_sync );
