@@ -111,11 +111,11 @@ class Counts:
         }
 
     def since(self, before):
-        """Only what came after `before`, an earlier look at the same process."""
+        """Only what came after `before`, an earlier look at the same process; its longest wait is not known."""
         if before:
             self.requests = {
-                number: (count - old[0], spent - old[1], longest)
-                for number, (count, spent, longest) in self.requests.items()
+                number: (count - old[0], spent - old[1], 0)
+                for number, (count, spent, _) in self.requests.items()
                 if count != (old := before.requests.get(number, (0, 0, 0)))[0]
             }
         return self
@@ -212,8 +212,9 @@ class Report:
         ranked = sorted(self.rows.items(), key=lambda one: -one[1]["client"])
         for name, row in ranked[:top]:
             count = max(row["client"], 1)
+            longest = f"{row['longest'] / 1e3:12.1f}" if row["longest"] else " " * 12
             yield f"  {name:30} {row['client']:9d} {row['waited'] / count / 1e3:12.1f} " \
-                  f"{row['longest'] / 1e3:12.1f} {row['handled'] / max(row['server'], 1) / 1e3:12.1f}"
+                  f"{longest} {row['handled'] / max(row['server'], 1) / 1e3:12.1f}"
         if len(ranked) > top:
             rest = sum(row["client"] for _, row in ranked[top:])
             yield f"  {len(ranked) - top} other kinds {' ' * 17} {rest:9d}"
