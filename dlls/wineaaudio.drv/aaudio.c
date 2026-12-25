@@ -874,8 +874,10 @@ static NTSTATUS aaudio_get_latency(void *args)
     aaudio_lock(stream);
 
     /* pretend we process audio in Period chunks, so max latency includes
-     * the period time.  Some native machines add .6666ms in shared mode. */
-    *params->latency = stream->period + 6666;
+     * the period time.  Some native machines add .6666ms in shared mode.
+     * DirectSound keeps three times this queued, which has to fill the device's
+     * buffer: a phone's mixer takes 40 ms at a time and plays gaps otherwise. */
+    *params->latency = max(stream->period, muldiv(stream->dev_queue_frames, 10000000, stream->fmt->nSamplesPerSec * 3)) + 6666;
 
     return aaudio_unlock_result(stream, &params->result, S_OK);
 }
