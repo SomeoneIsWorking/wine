@@ -150,6 +150,7 @@ void FILEDLG95_FILENAME_FillFromSelection (HWND hwnd);
 *   External Prototypes
 */
 extern FileOpenDlgInfos *get_filedlg_infoptr(HWND hwnd);
+extern BOOL request_file_name(FileOpenDlgInfos *info, UINT type, BOOL *ret);
 
 extern IShellFolder*    GetShellFolderFromPidl(LPITEMIDLIST pidlAbs);
 extern LPITEMIDLIST     GetParentPidl(LPITEMIDLIST pidl);

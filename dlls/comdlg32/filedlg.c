@@ -69,6 +69,7 @@
 #include "shlwapi.h"
 
 #include "wine/debug.h"
+#include "wine/filerequest.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(commdlg);
 
@@ -527,6 +528,47 @@ static void init_filedlg_infoA(OPENFILENAMEA *ofn, FileOpenDlgInfos *info)
     free(ofnW.lpstrFile);
 }
 
+static void free_filedlg_info(FileOpenDlgInfos *info)
+{
+    if (!info->unicode)
+    {
+        free((void *)info->defext);
+        free((void *)info->title);
+        free((void *)info->filter);
+        free((void *)info->customfilter);
+    }
+
+    free(info->filename);
+    free(info->initdir);
+}
+
+/* Asks the program that started Wine; returns FALSE when a dialog has to be shown. */
+static BOOL request_file_nameA(OPENFILENAMEA *ofn, UINT dlg_type, BOOL *ret)
+{
+    FileOpenDlgInfos info;
+    BOOL handled;
+
+    if (!__wine_can_ask_for_files())
+        return FALSE;
+    init_filedlg_infoA(ofn, &info);
+    handled = request_file_name(&info, dlg_type, ret);
+    free_filedlg_info(&info);
+    return handled;
+}
+
+static BOOL request_file_nameW(OPENFILENAMEW *ofn, UINT dlg_type, BOOL *ret)
+{
+    FileOpenDlgInfos info;
+    BOOL handled;
+
+    if (!__wine_can_ask_for_files())
+        return FALSE;
+    init_filedlg_infoW(ofn, &info);
+    handled = request_file_name(&info, dlg_type, ret);
+    free_filedlg_info(&info);
+    return handled;
+}
+
 /***********************************************************************
  *      GetFileDialog95
  *
@@ -564,16 +606,7 @@ static BOOL GetFileDialog95(FileOpenDlgInfos *info, UINT dlg_type)
         free(current_dir);
     }
 
-    if (!info->unicode)
-    {
-        free((void *)info->defext);
-        free((void *)info->title);
-        free((void *)info->filter);
-        free((void *)info->customfilter);
-    }
-
-    free(info->filename);
-    free(info->initdir);
+    free_filedlg_info(info);
 
     for (i = 0; i < ARRAY_SIZE(info->places); i++)
         ILFree(info->places[i]);
@@ -4131,6 +4164,8 @@ static inline BOOL is_win16_looks(DWORD flags)
  */
 BOOL WINAPI GetOpenFileNameA(OPENFILENAMEA *ofn)
 {
+    BOOL ret;
+
     TRACE("flags 0x%08lx\n", ofn->Flags);
 
     if (!valid_struct_size( ofn->lStructSize ))
@@ -4142,6 +4177,9 @@ BOOL WINAPI GetOpenFileNameA(OPENFILENAMEA *ofn)
     /* OFN_FILEMUSTEXIST implies OFN_PATHMUSTEXIST */
     if (ofn->Flags & OFN_FILEMUSTEXIST)
         ofn->Flags |= OFN_PATHMUSTEXIST;
+
+    if (request_file_nameA(ofn, OPEN_DIALOG, &ret))
+        return ret;
 
     if (is_win16_looks(ofn->Flags))
         return GetFileName31A(ofn, OPEN_DIALOG);
@@ -4166,6 +4204,8 @@ BOOL WINAPI GetOpenFileNameA(OPENFILENAMEA *ofn)
  */
 BOOL WINAPI GetOpenFileNameW(OPENFILENAMEW *ofn)
 {
+    BOOL ret;
+
     TRACE("flags 0x%08lx\n", ofn->Flags);
 
     if (!valid_struct_size( ofn->lStructSize ))
@@ -4177,6 +4217,9 @@ BOOL WINAPI GetOpenFileNameW(OPENFILENAMEW *ofn)
     /* OFN_FILEMUSTEXIST implies OFN_PATHMUSTEXIST */
     if (ofn->Flags & OFN_FILEMUSTEXIST)
         ofn->Flags |= OFN_PATHMUSTEXIST;
+
+    if (request_file_nameW(ofn, OPEN_DIALOG, &ret))
+        return ret;
 
     if (is_win16_looks(ofn->Flags))
         return GetFileName31W(ofn, OPEN_DIALOG);
@@ -4202,11 +4245,16 @@ BOOL WINAPI GetOpenFileNameW(OPENFILENAMEW *ofn)
  */
 BOOL WINAPI GetSaveFileNameA(OPENFILENAMEA *ofn)
 {
+    BOOL ret;
+
     if (!valid_struct_size( ofn->lStructSize ))
     {
         COMDLG32_SetCommDlgExtendedError( CDERR_STRUCTSIZE );
         return FALSE;
     }
+
+    if (request_file_nameA(ofn, SAVE_DIALOG, &ret))
+        return ret;
 
     if (is_win16_looks(ofn->Flags))
         return GetFileName31A(ofn, SAVE_DIALOG);
@@ -4232,11 +4280,16 @@ BOOL WINAPI GetSaveFileNameA(OPENFILENAMEA *ofn)
 BOOL WINAPI GetSaveFileNameW(
 	LPOPENFILENAMEW ofn) /* [in/out] address of init structure */
 {
+    BOOL ret;
+
     if (!valid_struct_size( ofn->lStructSize ))
     {
         COMDLG32_SetCommDlgExtendedError( CDERR_STRUCTSIZE );
         return FALSE;
     }
+
+    if (request_file_nameW(ofn, SAVE_DIALOG, &ret))
+        return ret;
 
     if (is_win16_looks(ofn->Flags))
         return GetFileName31W(ofn, SAVE_DIALOG);
