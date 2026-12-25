@@ -1030,22 +1030,27 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
         switch (entry->id)
         {
         case CrossProcessPreVirtualAlloc:
+        case CrossProcessPreVirtualFree:
+        case CrossProcessPreVirtualProtect:
+            /* the CPU backend holds a lock from "before" to "after", which may come much later or to another thread */
+            break;
         case CrossProcessPostVirtualAlloc:
             if (!pNotifyMemoryAlloc) break;
+            pNotifyMemoryAlloc( (void *)entry->addr, entry->size, entry->args[0], entry->args[1], FALSE, 0 );
             pNotifyMemoryAlloc( (void *)entry->addr, entry->size, entry->args[0], entry->args[1],
-                                entry->id == CrossProcessPostVirtualAlloc, entry->args[2] );
+                                TRUE, entry->args[2] );
             break;
-        case CrossProcessPreVirtualFree:
         case CrossProcessPostVirtualFree:
             if (!pNotifyMemoryFree) break;
+            pNotifyMemoryFree( (void *)entry->addr, entry->size, entry->args[0], FALSE, 0 );
             pNotifyMemoryFree( (void *)entry->addr, entry->size, entry->args[0],
-                               entry->id == CrossProcessPostVirtualFree, entry->args[1] );
+                               TRUE, entry->args[1] );
             break;
-        case CrossProcessPreVirtualProtect:
         case CrossProcessPostVirtualProtect:
             if (!pNotifyMemoryProtect) break;
+            pNotifyMemoryProtect( (void *)entry->addr, entry->size, entry->args[0], FALSE, 0 );
             pNotifyMemoryProtect( (void *)entry->addr, entry->size, entry->args[0],
-                                  entry->id == CrossProcessPostVirtualProtect, entry->args[1] );
+                                  TRUE, entry->args[1] );
             break;
         case CrossProcessFlushCache:
             if (!pBTCpu64FlushInstructionCache) break;

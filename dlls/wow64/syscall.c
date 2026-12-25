@@ -1604,22 +1604,27 @@ void WINAPI Wow64ProcessPendingCrossProcessItems(void)
         switch (entry->id)
         {
         case CrossProcessPreVirtualAlloc:
+        case CrossProcessPreVirtualFree:
+        case CrossProcessPreVirtualProtect:
+            /* the CPU backend holds a lock from "before" to "after", which may come much later or to another thread */
+            break;
         case CrossProcessPostVirtualAlloc:
             if (!pBTCpuNotifyMemoryAlloc) break;
+            pBTCpuNotifyMemoryAlloc( (void *)entry->addr, entry->size, entry->args[0], entry->args[1], FALSE, 0 );
             pBTCpuNotifyMemoryAlloc( (void *)entry->addr, entry->size, entry->args[0], entry->args[1],
-                                     entry->id == CrossProcessPostVirtualAlloc, entry->args[2] );
+                                     TRUE, entry->args[2] );
             break;
-        case CrossProcessPreVirtualFree:
         case CrossProcessPostVirtualFree:
             if (!pBTCpuNotifyMemoryFree) break;
+            pBTCpuNotifyMemoryFree( (void *)entry->addr, entry->size, entry->args[0], FALSE, 0 );
             pBTCpuNotifyMemoryFree( (void *)entry->addr, entry->size, entry->args[0],
-                                     entry->id == CrossProcessPostVirtualFree, entry->args[1] );
+                                    TRUE, entry->args[1] );
             break;
-        case CrossProcessPreVirtualProtect:
         case CrossProcessPostVirtualProtect:
             if (!pBTCpuNotifyMemoryProtect) break;
+            pBTCpuNotifyMemoryProtect( (void *)entry->addr, entry->size, entry->args[0], FALSE, 0 );
             pBTCpuNotifyMemoryProtect( (void *)entry->addr, entry->size, entry->args[0],
-                                       entry->id == CrossProcessPostVirtualProtect, entry->args[1] );
+                                       TRUE, entry->args[1] );
             break;
         case CrossProcessFlushCache:
             if (!pBTCpuFlushInstructionCache2) break;
