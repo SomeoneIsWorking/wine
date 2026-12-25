@@ -1306,8 +1306,7 @@ static HANDLE open_boot_event(const WCHAR *name)
 
     RtlInitUnicodeString(&str, name);
     InitializeObjectAttributes(&attr, &str, OBJ_OPENIF, 0, NULL);
-    if ((status = NtCreateEvent(&event, EVENT_ALL_ACCESS, &attr, NotificationEvent, FALSE)) &&
-        status != STATUS_OBJECT_NAME_EXISTS)
+    if (!NT_SUCCESS(status = NtCreateEvent(&event, EVENT_ALL_ACCESS, &attr, NotificationEvent, FALSE)))
         WINE_ERR("Failed to create %s, status %#lx.\n", wine_dbgstr_w(name), status);
     return event;
 }
