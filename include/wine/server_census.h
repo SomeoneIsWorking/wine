@@ -83,7 +83,7 @@ static inline struct server_census *server_census_open( const char *name, unsign
     census->is_server = is_server;
     census->pid       = getpid();
     census->start     = now;
-    if (name) strncpy( census->name, name, sizeof(census->name) - 1 );
+    if (name) snprintf( census->name, sizeof(census->name), "%s", name );
     __atomic_store_n( &census->magic, SERVER_CENSUS_MAGIC, __ATOMIC_RELEASE );
     return census;
 }
