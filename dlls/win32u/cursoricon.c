@@ -104,6 +104,18 @@ INT WINAPI NtUserShowCursor( BOOL show )
     return count;
 }
 
+/* the cursor of the thread's input as the server shares it */
+static BOOL get_shared_cursor( HCURSOR *cursor )
+{
+    struct object_lock lock = OBJECT_LOCK_INIT;
+    const input_shm_t *input_shm;
+    NTSTATUS status;
+
+    while ((status = get_shared_input( GetCurrentThreadId(), &lock, &input_shm )) == STATUS_PENDING)
+        *cursor = wine_server_ptr_handle( input_shm->cursor );
+    return !status;
+}
+
 /***********************************************************************
  *	     NtUserSetCursor (win32u.@)
  */
@@ -115,6 +127,16 @@ HCURSOR WINAPI NtUserSetCursor( HCURSOR cursor )
 
     TRACE( "%p\n", cursor );
 
+    /* many programs set the same one every frame */
+    if (ReadNoFence( &has_set_cursor ) && get_shared_cursor( &old_cursor ) && old_cursor == cursor)
+    {
+        if (cursor && !(obj = get_icon_ptr( cursor ))) goto set;
+        if (cursor) release_user_handle_ptr( obj );
+        check_for_events( QS_INPUT );
+        return cursor;
+    }
+
+set:
     SERVER_START_REQ( set_cursor )
     {
         req->flags = SET_CURSOR_HANDLE;
@@ -143,14 +165,7 @@ HCURSOR WINAPI NtUserGetCursor(void)
     if (!ReadNoFence( &has_set_cursor ))
         return LoadImageW( NULL, (LPCWSTR)IDC_WAIT, IMAGE_CURSOR, 0, 0, LR_SHARED | LR_DEFAULTSIZE );
 
-    SERVER_START_REQ( set_cursor )
-    {
-        req->flags = 0;
-        wine_server_call( req );
-        ret = wine_server_ptr_handle( reply->prev_handle );
-    }
-    SERVER_END_REQ;
-    return ret;
+    return get_shared_cursor( &ret ) ? ret : 0;
 }
 
 HICON alloc_cursoricon_handle( BOOL is_icon )
