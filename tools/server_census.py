@@ -60,7 +60,7 @@ AREAS = (
                              r"|.*thread_input|set_user_input_time|get_message.*|track_mouse.*|.*win_timer|.*user_.*"
                              r"|get_process_idle_event|.*_atom.*|set_keyboard_repeat|set_parent|get_serial_info|set_serial_info"),
     ("memory", r".*mapping.*|.*map_.*|unmap_view|get_image_.*"),
-    ("drivers", r".*device.*|set_irp_result|.*kernel_object.*|make_process_system|d3dkmt_.*"),
+    ("drivers", r".*device.*|set_irp_result|.*kernel_object.*|make_process_system|d3dkmt_.*|.*_controller"),
     ("handles and names", r"close_handle|dup_handle|set_handle_info|compare_objects|.*_directory|get_directory_entries"
                           r"|.*symlink|get_object_.*|set_object_permanence|.*security_object"),
     ("files and pipes", r".*file.*|.*_fd.*|get_handle_.*|flush|read|write|ioctl|.*pipe.*|.*socket.*|.*async.*|cancel_sync"
@@ -144,8 +144,8 @@ def between(before, after):
 
 
 class Report:
-    def __init__(self, title, looked, names, begun=None, seconds=None):
-        self.title, self.seconds, self.begun = title, seconds, begun
+    def __init__(self, title, looked, names, seconds=None):
+        self.title, self.seconds = title, seconds
         for counts in looked.values():
             if counts.protocol != names.version:
                 raise Refused(
@@ -183,17 +183,20 @@ class Report:
         handled = sum(row["handled"] for row in self.rows.values())
         waited = sum(row["waited"] for row in self.rows.values())
         rate = f", {self.total / self.seconds:.0f} a second" if self.seconds else ""
-        yield f"{self.title}: {self.total} requests{rate}; {waited / 1e6:.1f} ms from request to reply, " \
-              f"of which the server worked {handled / 1e6:.1f} ms"
-        missed = sum(abs(row["client"] - row["server"]) for row in self.rows.values())
-        yield f"  counted by the clients and by the server: {missed} apart"
+        yield f"{self.title}: {self.total} requests{rate}; {waited / 1e6:.1f} ms from request to reply"
+        if self.servers:
+            missed = sum(abs(row["client"] - row["server"]) for row in self.rows.values())
+            yield f"  the server worked {handled / 1e6:.1f} ms; its count and the clients' are {missed} apart"
+        else:
+            yield "  its server was started without counts"
         yield ""
-        if self.begun is not None:
+        if self.seconds is None:
+            begun = min(counts.start for counts in (*self.servers, *self.clients))
             yield "  process                          at ms   own code   requests    waited ms"
             for counts in sorted((*self.servers, *self.clients), key=lambda c: c.start):
-                ready = f"{(counts.ready - self.begun) / 1e6:10.1f}" if counts.ready else " " * 10
+                ready = f"{(counts.ready - begun) / 1e6:10.1f}" if counts.ready else " " * 10
                 asked = "" if counts.is_server else f"{counts.count:11d} {counts.spent / 1e6:12.1f}"
-                yield f"  {counts.name[:30]:30} {(counts.start - self.begun) / 1e6:8.1f} {ready}{asked}"
+                yield f"  {counts.name[:30]:30} {(counts.start - begun) / 1e6:8.1f} {ready}{asked}"
         else:
             yield "  process                         requests    waited ms"
             for counts in sorted(self.clients, key=lambda c: -c.count):
@@ -239,11 +242,10 @@ def run(args, names):
     folder.mkdir(parents=True, exist_ok=True)
     if look(folder):
         raise Refused(f"{folder} holds the counts of another run")
-    begun = time.monotonic_ns()
     program = subprocess.Popen(args.command, env=dict(os.environ, WINE_SERVER_CENSUS=str(folder)))
     if not args.ready:
         status = program.wait()
-        yield Report("the start and the run", look(folder), names, begun)
+        yield Report("the start and the run", look(folder), names)
         if status:
             print(f"the command ended with status {status}", file=sys.stderr)
         return
@@ -252,7 +254,7 @@ def run(args, names):
         if program.poll() is not None or time.monotonic() > limit:
             raise Refused(f"{args.ready} did not start")
         time.sleep(0.005)
-    yield Report(f"until {args.ready} ran its own code", look(folder), names, begun)
+    yield Report(f"until {args.ready} ran its own code", look(folder), names)
     if args.play:
         time.sleep(args.settle)
         looked, seconds = played(folder, args.play)
@@ -263,6 +265,8 @@ def run(args, names):
 def prove(args, names):
     """Runs the known program without and with its rounds, and says what the counts got wrong."""
     wrong, asked = [], []
+    # The first program of a session starts the desktop, which the two to compare must both find there.
+    subprocess.run([*args.command, "0"], check=True, stdout=subprocess.DEVNULL)
     for rounds in (0, CASE_ROUNDS):
         folder = args.out.resolve() / str(rounds)
         folder.mkdir(parents=True)
@@ -324,7 +328,7 @@ def main():
             looked = look(args.folder)
             if not looked:
                 raise Refused(f"{args.folder} holds no counts")
-            reports = [Report("all of it", looked, names, min(c.start for c in looked.values()))]
+            reports = [Report("all of it", looked, names)]
         else:
             looked, seconds = played(args.folder, args.play)
             reports = [Report(f"{seconds:.1f} s", looked, names, seconds=seconds)]
