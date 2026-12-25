@@ -125,6 +125,7 @@ extern void set_client_window_bgra( struct ANativeWindow *window, BOOL bgra );
 
 /* in the Java process */
 extern void presenter_init(void);
+extern void client_window_drawn( int hwnd );
 extern void presenter_set_view( int hwnd, ANativeWindow *window, int width, int height );
 
 

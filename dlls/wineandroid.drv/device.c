@@ -76,6 +76,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(android);
 
 static int desktop_client_fd = -1;
 static jobject java_object;
+static JavaVM *java_vm;
 
 #ifndef SYNC_IOC_WAIT
 #define SYNC_IOC_WAIT _IOW('>', 0, __s32)
@@ -448,11 +449,30 @@ static jobject load_java_method( JNIEnv* env, jmethodID *method, const char *nam
         *method = (*env)->GetMethodID( env, class, name, args );
         if (!*method)
         {
+            (*env)->ExceptionClear( env );  /* an app built before the method */
             LOG( FIXME, "method %s not found\n", name );
             return NULL;
         }
     }
     return java_object;
+}
+
+/* a window's first Vulkan or OpenGL frame was shown; on any thread */
+void client_window_drawn( int hwnd )
+{
+    static jmethodID method;
+    BOOL attached = FALSE;
+    jobject object;
+    JNIEnv *env;
+
+    if ((*java_vm)->GetEnv( java_vm, (void **)&env, JNI_VERSION_1_6 ) != JNI_OK)
+    {
+        if ((*java_vm)->AttachCurrentThread( java_vm, &env, NULL ) != JNI_OK) return;
+        attached = TRUE;
+    }
+    if ((object = load_java_method( env, &method, "clientWindowDrawn", "(I)V" )))
+        (*env)->CallVoidMethod( env, object, method, hwnd );
+    if (attached) (*java_vm)->DetachCurrentThread( java_vm );
 }
 
 static int createDesktopView_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out_size, ULONG_PTR *ret_size, int *reply_fd )
@@ -1036,6 +1056,7 @@ void wine_init_jni( JNIEnv *env, jobject obj )
     int sockfd;
 
     java_object = (*env)->NewGlobalRef( env, obj );
+    (*env)->GetJavaVM( env, &java_vm );
     looper_env = env;
     if (!(looper = pALooper_forThread()))
     {

@@ -91,6 +91,7 @@ public abstract class WineDesktop extends ContextWrapper
 
     protected TopView top_view;
     protected WineWindow desktop_window;
+    private boolean shows_picture;
     protected WineWindow message_window;
     private PointerIcon current_cursor;
     private Pads pads;
@@ -108,6 +109,9 @@ public abstract class WineDesktop extends ContextWrapper
 
     /* what the desktop has room for */
     protected abstract Rect window_bounds();
+
+    /* whether a program's window shows a picture: it drew one, which can be long after the window opened */
+    protected void picture_changed( boolean shows ) {}
 
     /* starts the first program; once in a process */
     public void start()
@@ -789,11 +793,13 @@ public abstract class WineDesktop extends ContextWrapper
         static protected final int SWP_NOZORDER = 0x04;
         static protected final int WS_VISIBLE = 0x10000000;
         static protected final int WS_MINIMIZE = 0x20000000;
+        static private final int SHOWN_SIDE = 64;
 
         protected int hwnd;
         protected int owner;
         protected int style;
         protected boolean visible;
+        protected boolean drawn;  // it or a window in it
         protected Rect visible_rect;
         protected Rect client_rect;
         protected WineWindow parent;
@@ -821,9 +827,10 @@ public abstract class WineDesktop extends ContextWrapper
         {
             Log.i( LOGTAG, String.format( "destroy hwnd %08x", hwnd ));
             visible = false;
-            win_map.remove( this );
+            win_map.remove( hwnd );
             if (parent != null) parent.children.remove( this );
             destroy_window_groups();
+            update_picture();
         }
 
         public WineWindowGroup create_window_groups()
@@ -956,6 +963,22 @@ public abstract class WineDesktop extends ContextWrapper
                                          client_rect.top - visible_rect.top,
                                          client_rect.right - visible_rect.left,
                                          client_rect.bottom  - visible_rect.top );
+            update_picture();
+        }
+
+        public void picture_drawn()
+        {
+            WineWindow top = this;
+            while (top.parent != null && top.parent != desktop_window) top = top.parent;
+            top.drawn = true;
+            update_picture();
+        }
+
+        /* one a player sees; smaller ones are helpers that programs keep off the screen */
+        protected boolean shows_picture()
+        {
+            return visible && drawn && parent == desktop_window &&
+                   Math.min( visible_rect.width(), visible_rect.height() ) >= SHOWN_SIDE;
         }
 
         public void set_parent( WineWindow new_parent )
@@ -1100,6 +1123,7 @@ public abstract class WineDesktop extends ContextWrapper
 
     protected class WineView extends TextureView implements TextureView.SurfaceTextureListener
     {
+        private static final int PICTURE_SIDE = 256;
         private WineWindow window;
 
         public WineView( Context c, WineWindow win )
@@ -1155,6 +1179,25 @@ public abstract class WineDesktop extends ContextWrapper
         @Override
         public void onSurfaceTextureUpdated(SurfaceTexture surftex)
         {
+            if (!window.drawn && window != desktop_window && has_picture()) window.picture_drawn();
+        }
+
+        /* more than one colour inside its frame: a window is cleared long before its program draws in it */
+        private boolean has_picture()
+        {
+            Bitmap picture = getBitmap( Math.min( getWidth(), PICTURE_SIDE ), Math.min( getHeight(), PICTURE_SIDE ));
+            if (picture == null) return false;
+            Rect inside = new Rect( window.client_rect );
+            inside.offset( -window.visible_rect.left, -window.visible_rect.top );
+            int left = inside.left * picture.getWidth() / getWidth() + 1;
+            int top = inside.top * picture.getHeight() / getHeight() + 1;
+            int width = Math.min( inside.right * picture.getWidth() / getWidth(), picture.getWidth() ) - 1 - left;
+            int height = Math.min( inside.bottom * picture.getHeight() / getHeight(), picture.getHeight() ) - 1 - top;
+            if (width <= 0 || height <= 0 || left < 0 || top < 0) return true;  // all frame
+            int[] pixels = new int[width * height];
+            picture.getPixels( pixels, 0, width, left, top, width, height );
+            for (int pixel : pixels) if (pixel != pixels[0]) return true;
+            return false;
         }
 
         @TargetApi(24)
@@ -1271,6 +1314,16 @@ public abstract class WineDesktop extends ContextWrapper
         }
     }
 
+    private void update_picture()
+    {
+        boolean shows = false;
+        if (desktop_window != null)
+            for (WineWindow child : desktop_window.children) shows |= child.shows_picture();
+        if (shows == shows_picture) return;
+        shows_picture = shows;
+        picture_changed( shows );
+    }
+
     protected WineWindow get_window( int hwnd )
     {
         return win_map.get( hwnd );
@@ -1302,7 +1355,9 @@ public abstract class WineDesktop extends ContextWrapper
                 desktop_window = win;
                 top_view.addView( desktop_window.create_whole_view() );
                 desktop_window.client_group.bringToFront();
-                desktop_window.window_group.get_content_view().requestFocus();
+                View desktop = desktop_window.window_group.get_content_view();
+                desktop.setAlpha( 0 );  // there for input; the programs' windows lie on the background
+                desktop.requestFocus();
             }
         }
     }
@@ -1370,6 +1425,14 @@ public abstract class WineDesktop extends ContextWrapper
     public void createClientView( final int hwnd )
     {
         postToUiThread( new Runnable() { public void run() { create_client_view( hwnd ); }} );
+    }
+
+    public void clientWindowDrawn( final int hwnd )
+    {
+        postToUiThread( new Runnable() { public void run() {
+            WineWindow win = get_window( hwnd );
+            if (win != null) win.picture_drawn();
+        }} );
     }
 
     public void destroyWindow( final int hwnd )

@@ -71,6 +71,7 @@ struct presenter
     int              shown;       /* the slot given to the compositor last, -1 for none */
     int              replaced;    /* the slot it replaces, until the compositor confirms */
     BOOL             applying;    /* a transaction has not completed */
+    BOOL             drawn;       /* a frame was shown */
 };
 
 struct completion
@@ -186,6 +187,8 @@ static void apply_next_frame( struct presenter *presenter )
     presenter->replaced = presenter->shown;
     presenter->shown = frame.slot;
     presenter->applying = TRUE;
+    if (!presenter->drawn) client_window_drawn( presenter->hwnd );
+    presenter->drawn = TRUE;
 }
 
 /* the frame on the screen waits to be shown again when no newer one does */
