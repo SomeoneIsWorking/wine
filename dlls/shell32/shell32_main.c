@@ -47,6 +47,7 @@
 #include "shfldr.h"
 
 #include "wine/debug.h"
+#include "wine/unixlib.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(shell);
 
@@ -1069,6 +1070,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID fImpLoad)
     case DLL_PROCESS_ATTACH:
         shell32_hInstance = hinstDLL;
         DisableThreadLibraryCalls(shell32_hInstance);
+        __wine_init_unix_call();
 
         /* get full path to this DLL for IExtractIconW_fnGetIconLocation() */
         GetModuleFileNameW(hinstDLL, swShell32Name, MAX_PATH);

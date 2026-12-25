@@ -1123,6 +1123,7 @@ SOURCES = \
 	wine/epm.idl \
 	wine/exception.h \
 	wine/fil_data.idl \
+	wine/filerequest.h \
 	wine/gdi_driver.h \
 	wine/glu.h \
 	wine/hid.h \
