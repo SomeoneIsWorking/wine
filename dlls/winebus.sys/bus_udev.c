@@ -1786,6 +1786,26 @@ static int dev_watch = -1;
 static int devinput_watch = -1;
 #endif
 
+/* Only Steam Input's virtual controllers are taken from evdev, udev_add_device() leaves the others to
+ * SDL. Closing an input device can take the kernel 25 ms, so they are told apart without opening them. */
+static BOOL is_evdev_wanted(const char *base)
+{
+    static const char *const names[] = {"vendor", "product"};
+    unsigned int ids[2] = {0};
+    char path[MAX_PATH];
+    FILE *file;
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        snprintf(path, sizeof(path), "/sys/class/input/%s/device/id/%s", base, names[i]);
+        if (!(file = fopen(path, "r"))) return TRUE;
+        if (fscanf(file, "%x", &ids[i]) != 1) ids[i] = 0;
+        fclose(file);
+    }
+    return ids[0] == 0x28de && ids[1] == 0x11ff;
+}
+
 static void maybe_add_devnode(const char *base, const char *dir, const char *subsystem)
 {
     char *syspath = NULL, devnode[MAX_PATH], syslink[MAX_PATH];
@@ -1794,6 +1814,8 @@ static void maybe_add_devnode(const char *base, const char *dir, const char *sub
     int fd = -1;
 
     TRACE("Considering %s/%s...\n", dir, base);
+
+    if (!strcmp(subsystem, "input") && !is_evdev_wanted(base)) return;
 
     snprintf(devnode, sizeof(devnode), "%s/%s", dir, base);
     if ((fd = open(devnode, O_RDWR)) < 0)
