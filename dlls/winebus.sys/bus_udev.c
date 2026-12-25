@@ -2192,6 +2192,7 @@ NTSTATUS udev_bus_init(void *args)
 #ifdef HAVE_SYS_INOTIFY_H
     else build_initial_deviceset_direct();
 #endif
+    if (!bus_event_queue_initial_devices_done(&event_queue)) goto error;
 
     return STATUS_SUCCESS;
 

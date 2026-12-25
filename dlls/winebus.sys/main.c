@@ -1023,7 +1023,7 @@ static DWORD CALLBACK bus_main_thread(void *args)
     TRACE("%s main loop starting\n", debugstr_w(bus.name));
     status = winebus_call(bus.init_code, bus.init_args);
     *bus.init_status = status;
-    SetEvent(bus.init_done);
+    if (status) SetEvent(bus.init_done);
     TRACE("%s main loop started\n", debugstr_w(bus.name));
 
     bus.bus_event->type = BUS_EVENT_TYPE_NONE;
@@ -1033,7 +1033,9 @@ static DWORD CALLBACK bus_main_thread(void *args)
         struct bus_event *event = bus.bus_event;
         switch (event->type)
         {
-        case BUS_EVENT_TYPE_NONE: break;
+        case BUS_EVENT_TYPE_NONE:  /* the initial devices are done */
+            SetEvent(bus.init_done);
+            break;
         case BUS_EVENT_TYPE_DEVICE_REMOVED:
             RtlEnterCriticalSection(&device_list_cs);
             device = bus_find_unix_device(event->device);

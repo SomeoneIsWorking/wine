@@ -387,6 +387,18 @@ BOOL bus_event_queue_device_created(struct list *queue, struct unix_device *devi
     return TRUE;
 }
 
+/* tells the bus thread that the devices which were there from the start are all queued */
+BOOL bus_event_queue_initial_devices_done(struct list *queue)
+{
+    struct bus_event_entry *entry = malloc(sizeof(*entry));
+    if (!entry) return FALSE;
+
+    entry->event.type = BUS_EVENT_TYPE_NONE;
+    list_add_tail(queue, &entry->entry);
+
+    return TRUE;
+}
+
 BOOL bus_event_queue_input_report(struct list *queue, struct unix_device *device, BYTE *report, USHORT length)
 {
     ULONG size = offsetof(struct bus_event_entry, event.input_report.buffer[length]);

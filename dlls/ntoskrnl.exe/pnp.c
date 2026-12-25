@@ -41,6 +41,9 @@ static CONDITION_VARIABLE invalidated_devices_cv = CONDITION_VARIABLE_INIT;
 
 static DEVICE_OBJECT **invalidated_devices;
 static size_t invalidated_devices_count;
+static BOOL invalidated_devices_busy;
+static CONDITION_VARIABLE invalidated_devices_done_cv = CONDITION_VARIABLE_INIT;
+static DWORD device_enum_thread_id;
 
 static inline const char *debugstr_propkey( const DEVPROPKEY *id )
 {
@@ -1547,6 +1550,8 @@ static DWORD CALLBACK device_enum_thread_proc(void *arg)
 
         EnterCriticalSection( &invalidated_devices_cs );
 
+        invalidated_devices_busy = FALSE;
+        if (!invalidated_devices_count) WakeAllConditionVariable( &invalidated_devices_done_cv );
         while (!invalidated_devices_count)
             SleepConditionVariableCS( &invalidated_devices_cv, &invalidated_devices_cs, INFINITE );
 
@@ -1555,12 +1560,23 @@ static DWORD CALLBACK device_enum_thread_proc(void *arg)
         /* Don't hold the CS while enumerating the device. Tests show that
          * calling IoInvalidateDeviceRelations() from another thread shouldn't
          * block, even if this thread is blocked in an IRP handler. */
+        invalidated_devices_busy = TRUE;
         LeaveCriticalSection( &invalidated_devices_cs );
 
         handle_bus_relations( device );
     }
 
     return 0;
+}
+
+/* Wait until the devices found so far, and the ones found on them, have their drivers. */
+void pnp_manager_wait_devices(void)
+{
+    if (GetCurrentThreadId() == device_enum_thread_id) return;
+    EnterCriticalSection( &invalidated_devices_cs );
+    while (invalidated_devices_count || invalidated_devices_busy)
+        SleepConditionVariableCS( &invalidated_devices_done_cv, &invalidated_devices_cs, INFINITE );
+    LeaveCriticalSection( &invalidated_devices_cs );
 }
 
 void pnp_manager_start(void)
@@ -1585,7 +1601,7 @@ void pnp_manager_start(void)
     if (err)
         ERR("RpcBindingFromStringBinding() failed, error %#lx\n", err);
 
-    CreateThread( NULL, 0, device_enum_thread_proc, NULL, 0, NULL );
+    CreateThread( NULL, 0, device_enum_thread_proc, NULL, 0, &device_enum_thread_id );
 }
 
 void pnp_manager_stop_driver( struct wine_driver *driver )

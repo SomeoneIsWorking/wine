@@ -4440,6 +4440,7 @@ NTSTATUS WINAPI ZwLoadDriver( const UNICODE_STRING *service_name )
     driver->service_handle = service_handle;
 
     wine_enumerate_root_devices( service_name->Buffer + wcslen( servicesW ) );
+    pnp_manager_wait_devices();
 
     set_service_status( service_handle, SERVICE_RUNNING,
                         SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN );

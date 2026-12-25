@@ -238,6 +238,7 @@ extern void bus_event_cleanup(struct bus_event *event);
 extern void bus_event_queue_destroy(struct list *queue);
 extern BOOL bus_event_queue_device_removed(struct list *queue, struct unix_device *device);
 extern BOOL bus_event_queue_device_created(struct list *queue, struct unix_device *device, struct device_desc *desc);
+extern BOOL bus_event_queue_initial_devices_done(struct list *queue);
 extern BOOL bus_event_queue_input_report(struct list *queue, struct unix_device *device,
                                          BYTE *report, USHORT length);
 extern BOOL bus_event_queue_pop(struct list *queue, struct bus_event *event);

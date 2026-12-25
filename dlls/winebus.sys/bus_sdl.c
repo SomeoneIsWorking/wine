@@ -1107,6 +1107,7 @@ static void process_device_event(SDL_Event *event)
 NTSTATUS sdl_bus_init(void *args)
 {
     const char *mapping;
+    SDL_Event event;
     int i;
 
     TRACE("args %p\n", args);
@@ -1223,6 +1224,9 @@ NTSTATUS sdl_bus_init(void *args)
                 WARN("Failed to add registry mapping %s\n", pSDL_GetError());
         }
     }
+
+    while (pSDL_WaitEventTimeout(&event, 0)) process_device_event(&event);
+    if (!bus_event_queue_initial_devices_done(&event_queue)) goto failed;
 
     return STATUS_SUCCESS;
 

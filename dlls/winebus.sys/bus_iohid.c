@@ -371,6 +371,8 @@ NTSTATUS iohid_bus_init(void *args)
     IOHIDManagerRegisterDeviceMatchingCallback(hid_manager, handle_DeviceMatchingCallback, NULL);
     IOHIDManagerRegisterDeviceRemovalCallback(hid_manager, handle_RemovalCallback, NULL);
     IOHIDManagerScheduleWithRunLoop(hid_manager, run_loop, kCFRunLoopDefaultMode);
+    /* the devices come from the run loop, which does not say when it told the last of them */
+    if (!bus_event_queue_initial_devices_done(&event_queue)) return STATUS_NO_MEMORY;
     return STATUS_SUCCESS;
 }
 
