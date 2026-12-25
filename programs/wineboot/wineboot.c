@@ -1454,38 +1454,41 @@ static int ProcessWindowsFileProtection(void)
     return 1;
 }
 
-static BOOL start_services_process(void)
+/* Whether a service that is not Wine's own starts by itself; its program may expect it without asking. */
+static BOOL has_foreign_autostart_service(void)
 {
-    static const WCHAR svcctl_started_event[] = SVCCTL_STARTED_EVENT;
-    PROCESS_INFORMATION pi;
-    STARTUPINFOW si = { sizeof(si) };
-    HANDLE wait_handles[2];
+    WCHAR name[256], path[MAX_PATH], expanded[MAX_PATH], windows[MAX_PATH];
+    DWORD index, len, type, start, size;
+    BOOL found = FALSE;
+    HKEY services;
 
-    if (!CreateProcessW(L"C:\\windows\\system32\\services.exe", NULL,
-                        NULL, NULL, TRUE, DETACHED_PROCESS, NULL, NULL, &si, &pi))
+    GetWindowsDirectoryW( windows, ARRAY_SIZE(windows) );
+    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Services", 0, KEY_READ, &services )) return FALSE;
+    for (index = 0; !found; index++)
     {
-        WINE_ERR("Couldn't start services.exe: error %lu\n", GetLastError());
-        return FALSE;
+        const WCHAR *ptr = expanded;
+
+        len = ARRAY_SIZE(name);
+        if (RegEnumKeyExW( services, index, name, &len, NULL, NULL, NULL, NULL )) break;
+        size = sizeof(start);
+        if (RegGetValueW( services, name, L"Start", RRF_RT_REG_DWORD, NULL, &start, &size ) || start > SERVICE_AUTO_START) continue;
+        size = sizeof(type);
+        if (RegGetValueW( services, name, L"Type", RRF_RT_REG_DWORD, NULL, &type, &size )) continue;
+        size = sizeof(path);
+        if (RegGetValueW( services, name, L"ImagePath", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+                          NULL, path, &size )) continue;
+        ExpandEnvironmentStringsW( path, expanded, ARRAY_SIZE(expanded) );
+        if (*ptr == '"') ptr++;
+        if (!wcsnicmp( ptr, L"\\??\\", 4 )) ptr += 4;
+        if (!wcsnicmp( ptr, windows, wcslen( windows ))) continue;
+        if (wcschr( ptr, ':' ))
+        {
+            WINE_TRACE( "%s starts by itself: %s\n", wine_dbgstr_w(name), wine_dbgstr_w(ptr) );
+            found = TRUE;
+        }
     }
-    CloseHandle(pi.hThread);
-
-    wait_handles[0] = CreateEventW(NULL, TRUE, FALSE, svcctl_started_event);
-    wait_handles[1] = pi.hProcess;
-
-    /* wait for the event to become available or the process to exit */
-    if ((WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE)) == WAIT_OBJECT_0 + 1)
-    {
-        DWORD exit_code;
-        GetExitCodeProcess(pi.hProcess, &exit_code);
-        WINE_ERR("Unexpected termination of services.exe - exit code %ld\n", exit_code);
-        CloseHandle(pi.hProcess);
-        CloseHandle(wait_handles[0]);
-        return FALSE;
-    }
-
-    CloseHandle(pi.hProcess);
-    CloseHandle(wait_handles[0]);
-    return TRUE;
+    RegCloseKey( services );
+    return found;
 }
 
 static HANDLE start_rundll32( const WCHAR *inf_path, const WCHAR *install, WORD machine )
@@ -1946,8 +1949,7 @@ int __cdecl main( int argc, char *argv[] )
     if (NtQuerySystemInformationEx( SystemSupportedProcessorArchitectures, &process, sizeof(process),
                                     machines, sizeof(machines), NULL )) machines[0].Machine = 0;
 
-    /* create event to be inherited by services.exe */
-    InitializeObjectAttributes( &attr, &nameW, OBJ_OPENIF | OBJ_INHERIT, 0, NULL );
+    InitializeObjectAttributes( &attr, &nameW, OBJ_OPENIF, 0, NULL );
     NtCreateEvent( &event, EVENT_ALL_ACCESS, &attr, NotificationEvent, 0 );
 
     ResetEvent( event );  /* in case this is a restart */
@@ -1965,7 +1967,12 @@ int __cdecl main( int argc, char *argv[] )
     if (init || (kill && !restart))
     {
         ProcessRunKeys( HKEY_LOCAL_MACHINE, L"RunServices", FALSE, FALSE );
-        start_services_process();
+        /* otherwise the first program that needs services or drivers starts them, see wait_services() in ntdll */
+        if (has_foreign_autostart_service())
+        {
+            ULONG drivers = TRUE;
+            NtSetInformationProcess( GetCurrentProcess(), ProcessWineWaitServices, &drivers, sizeof(drivers) );
+        }
     }
     if (init || update) update_wineprefix( update );
 
@@ -1985,6 +1992,8 @@ int __cdecl main( int argc, char *argv[] )
 
     WINE_TRACE("Operation done\n");
 
+    /* nothing of Wine's may be running to keep it, and one boot is enough for as long as the server lives */
+    NtMakePermanentObject( event );
     SetEvent( event );
     return 0;
 }

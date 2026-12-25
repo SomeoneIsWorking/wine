@@ -300,6 +300,9 @@ static void rawinput_update_device_list(void)
     }
     else
     {
+        ULONG drivers = TRUE;
+
+        NtSetInformationProcess( GetCurrentProcess(), ProcessWineWaitServices, &drivers, sizeof(drivers) );
         if (!(device_classes_key = reg_open_key( NULL, device_classesW, wcslen( device_classesW ) * sizeof(WCHAR) )))
         {
             WARN( "no key.\n" );

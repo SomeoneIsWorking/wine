@@ -1932,10 +1932,23 @@ NTSTATUS WINAPI NtCreateDirectoryObject( HANDLE *handle, ACCESS_MASK access, OBJ
  */
 NTSTATUS WINAPI NtOpenDirectoryObject( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr )
 {
+    static const WCHAR dosW[] = {'\\','?','?'};
+    static const WCHAR dosdevicesW[] = {'\\','D','o','s','D','e','v','i','c','e','s'};
     unsigned int ret;
 
     *handle = 0;
     if ((ret = validate_open_object_attributes( attr ))) return ret;
+
+    /* the mount manager makes the drives in there */
+    if ((access & DIRECTORY_QUERY) && !attr->RootDirectory && attr->ObjectName)
+    {
+        SIZE_T len = attr->ObjectName->Length / sizeof(WCHAR);
+
+        if (len && attr->ObjectName->Buffer[len - 1] == '\\') len--;
+        if ((len == ARRAY_SIZE(dosW) && !wcsnicmp( attr->ObjectName->Buffer, dosW, len )) ||
+            (len == ARRAY_SIZE(dosdevicesW) && !wcsnicmp( attr->ObjectName->Buffer, dosdevicesW, len )))
+            wait_services( TRUE );
+    }
 
     SERVER_START_REQ( open_directory )
     {
@@ -2085,11 +2098,13 @@ NTSTATUS WINAPI NtCreateSymbolicLinkObject( HANDLE *handle, ACCESS_MASK access,
 NTSTATUS WINAPI NtOpenSymbolicLinkObject( HANDLE *handle, ACCESS_MASK access,
                                           const OBJECT_ATTRIBUTES *attr )
 {
+    BOOL waited = FALSE;
     unsigned int ret;
 
     *handle = 0;
     if ((ret = validate_open_object_attributes( attr ))) return ret;
 
+retry:
     SERVER_START_REQ( open_symlink )
     {
         req->access     = access;
@@ -2101,6 +2116,11 @@ NTSTATUS WINAPI NtOpenSymbolicLinkObject( HANDLE *handle, ACCESS_MASK access,
         *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+    if (ret == STATUS_OBJECT_NAME_NOT_FOUND && !waited && wait_services_for_object( attr ))
+    {
+        waited = TRUE;
+        goto retry;
+    }
     return ret;
 }
 

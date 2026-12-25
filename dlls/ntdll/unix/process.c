@@ -1948,6 +1948,7 @@ NTSTATUS WINAPI NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class, 
 
     case ProcessWineMakeProcessSystem:
         if (size != sizeof(HANDLE *)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (handle == GetCurrentProcess()) is_system_process = TRUE;
         SERVER_START_REQ( make_process_system )
         {
             req->handle = wine_server_obj_handle( handle );
@@ -1956,6 +1957,12 @@ NTSTATUS WINAPI NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class, 
         }
         SERVER_END_REQ;
         return ret;
+
+    case ProcessWineWaitServices:
+        if (size != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (handle != GetCurrentProcess()) return STATUS_NOT_SUPPORTED;
+        wait_services( *(const ULONG *)info );
+        return STATUS_SUCCESS;
 
     case ProcessWineGrantAdminToken:
         SERVER_START_REQ( grant_process_admin_token )

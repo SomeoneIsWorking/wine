@@ -1572,76 +1572,228 @@ static WCHAR *build_command_line( WCHAR **wargv )
 
 
 /***********************************************************************
+ *           start_boot_process
+ *
+ * Start one of the processes that every other one relies on.
+ */
+static unsigned int start_boot_process( const WCHAR *name, const WCHAR *args, WCHAR *env, SIZE_T size,
+                                        HANDLE *process )
+{
+    static const WCHAR ntprefixW[] = {'\\','?','?','\\'};
+    static const WCHAR quoteW[] = {'"',0};
+    RTL_USER_PROCESS_PARAMETERS params = { sizeof(params), sizeof(params) };
+    PS_ATTRIBUTE_LIST ps_attr;
+    PS_CREATE_INFO create_info;
+    WCHAR path[MAX_PATH], cmdline[MAX_PATH];
+    HANDLE thread;
+    unsigned int status;
+
+    memcpy( path, ntprefixW, sizeof(ntprefixW) );
+    wcscpy( path + ARRAY_SIZE(ntprefixW), system_dir + 4 );
+    wcscat( path, name );
+    wcscpy( cmdline, quoteW );
+    wcscat( cmdline, path + 4 );
+    wcscat( cmdline, quoteW );
+    wcscat( cmdline, args );
+
+    env[size] = 0;
+    params.Flags           = PROCESS_PARAMS_FLAG_NORMALIZED;
+    params.Environment     = env;
+    params.EnvironmentSize = size;
+    init_unicode_string( &params.CurrentDirectory.DosPath, system_dir + 4 );
+    init_unicode_string( &params.ImagePathName, path + 4 );
+    init_unicode_string( &params.CommandLine, cmdline );
+    init_unicode_string( &params.WindowTitle, path + 4 );
+
+    ps_attr.TotalLength = sizeof(ps_attr);
+    ps_attr.Attributes[0].Attribute    = PS_ATTRIBUTE_IMAGE_NAME;
+    ps_attr.Attributes[0].Size         = wcslen( path ) * sizeof(WCHAR);
+    ps_attr.Attributes[0].ValuePtr     = path;
+    ps_attr.Attributes[0].ReturnLength = NULL;
+
+    wine_server_fd_to_handle( 2, GENERIC_WRITE | SYNCHRONIZE, OBJ_INHERIT, &params.hStdError );
+
+    status = NtCreateUserProcess( process, &thread, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS,
+                                  NULL, NULL, PROCESS_CREATE_FLAGS_NO_DEBUG_INHERIT,
+                                  THREAD_CREATE_FLAGS_CREATE_SUSPENDED, &params,
+                                  &create_info, &ps_attr );
+    NtClose( params.hStdError );
+    if (status) return status;
+    NtResumeThread( thread, NULL );
+    NtClose( thread );
+    return STATUS_SUCCESS;
+}
+
+
+/***********************************************************************
+ *           open_boot_event
+ *
+ * Open an event that stays unset until a boot process is done. The first one to open it is told
+ * STATUS_SUCCESS and has to start that process, the others STATUS_OBJECT_NAME_EXISTS.
+ */
+static unsigned int open_boot_event( const WCHAR *name, HANDLE *event )
+{
+    UNICODE_STRING nameW;
+    OBJECT_ATTRIBUTES attr;
+
+    init_unicode_string( &nameW, name );
+    InitializeObjectAttributes( &attr, &nameW, OBJ_OPENIF, 0, NULL );
+    return NtCreateEvent( event, EVENT_ALL_ACCESS, &attr, NotificationEvent, 0 );
+}
+
+
+/* wait for the event, or for the end of the process that should set it; close both */
+static void wait_boot_event( HANDLE event, HANDLE process )
+{
+    HANDLE handles[2] = { event, process };
+    int count = process ? 2 : 1;
+    LARGE_INTEGER timeout;
+
+    timeout.QuadPart = (ULONGLONG)5 * 60 * 1000 * -10000;
+    if (NtWaitForMultipleObjects( count, handles, WaitAny, FALSE, &timeout ) == WAIT_TIMEOUT)
+        ERR( "boot event wait timed out\n" );
+    while (count) NtClose( handles[--count] );
+}
+
+
+/***********************************************************************
  *           run_wineboot
  */
 static void run_wineboot( WCHAR *env, SIZE_T size )
 {
     static const WCHAR eventW[] = {'\\','K','e','r','n','e','l','O','b','j','e','c','t','s',
         '\\','_','_','w','i','n','e','b','o','o','t','_','e','v','e','n','t',0};
-    static const WCHAR appnameW[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s',
-        '\\','s','y','s','t','e','m','3','2','\\','w','i','n','e','b','o','o','t','.','e','x','e',0};
-    static const WCHAR cmdlineW[] = {'"','C',':','\\','w','i','n','d','o','w','s','\\',
-        's','y','s','t','e','m','3','2','\\','w','i','n','e','b','o','o','t','.','e','x','e','"',
-        ' ','-','-','i','n','i','t',0};
-    RTL_USER_PROCESS_PARAMETERS params = { sizeof(params), sizeof(params) };
-    PS_ATTRIBUTE_LIST ps_attr;
-    PS_CREATE_INFO create_info;
-    HANDLE process, thread, handles[2];
-    UNICODE_STRING nameW;
-    OBJECT_ATTRIBUTES attr;
-    LARGE_INTEGER timeout;
-    unsigned int status;
-    int count = 1;
+    static const WCHAR winebootW[] = {'w','i','n','e','b','o','o','t','.','e','x','e',0};
+    static const WCHAR argsW[] = {' ','-','-','i','n','i','t',0};
+    HANDLE event, process = 0;
+    unsigned int status = open_boot_event( eventW, &event );
 
-    init_unicode_string( &nameW, eventW );
-    InitializeObjectAttributes( &attr, &nameW, OBJ_OPENIF, 0, NULL );
-    status = NtCreateEvent( &handles[0], EVENT_ALL_ACCESS, &attr, NotificationEvent, 0 );
-    if (status == STATUS_OBJECT_NAME_EXISTS) goto wait;
-    if (status)
+    if (!status)
+    {
+        virtual_init_user_shared_data();
+        if ((status = start_boot_process( winebootW, argsW, env, size, &process )))
+        {
+            ERR( "failed to start wineboot %x\n", status );
+            NtClose( event );
+            return;
+        }
+    }
+    else if (status != STATUS_OBJECT_NAME_EXISTS)
     {
         ERR( "failed to create wineboot event, expect trouble\n" );
         return;
     }
+    wait_boot_event( event, process );
+}
 
-    virtual_init_user_shared_data();
-    env[size] = 0;
-    params.Flags           = PROCESS_PARAMS_FLAG_NORMALIZED;
-    params.Environment     = env;
-    params.EnvironmentSize = size;
-    init_unicode_string( &params.CurrentDirectory.DosPath, system_dir + 4 );
-    init_unicode_string( &params.ImagePathName, appnameW + 4 );
-    init_unicode_string( &params.CommandLine, cmdlineW );
-    init_unicode_string( &params.WindowTitle, appnameW + 4 );
-    init_unicode_string( &nameW, appnameW );
 
-    ps_attr.TotalLength = sizeof(ps_attr);
-    ps_attr.Attributes[0].Attribute    = PS_ATTRIBUTE_IMAGE_NAME;
-    ps_attr.Attributes[0].Size         = sizeof(appnameW) - sizeof(WCHAR);
-    ps_attr.Attributes[0].ValuePtr     = (WCHAR *)appnameW;
-    ps_attr.Attributes[0].ReturnLength = NULL;
+/***********************************************************************
+ *           get_boot_environment
+ *
+ * The environment of a boot process: the one Wine was started with, whatever this program made of its own.
+ */
+static WCHAR *get_boot_environment( SIZE_T *pos )
+{
+    static const WCHAR valueW[] = {'1',0};
+    SIZE_T size;
+    WCHAR *env = get_initial_environment( pos, &size );
 
-    wine_server_fd_to_handle( 2, GENERIC_WRITE | SYNCHRONIZE, OBJ_INHERIT, &params.hStdError );
+    add_dynamic_environment( &env, pos, &size );
+    add_registry_environment( &env, pos, &size );
+    if (is_prefix_bootstrap) set_env_var( &env, pos, &size, bootstrapW, ARRAY_SIZE(bootstrapW), valueW );
+    env[*pos] = 0;
+    return env;
+}
 
-    status = NtCreateUserProcess( &process, &thread, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS,
-                                  NULL, NULL, 0, THREAD_CREATE_FLAGS_CREATE_SUSPENDED, &params,
-                                  &create_info, &ps_attr );
-    NtClose( params.hStdError );
 
-    if (status)
+BOOL is_system_process = FALSE;
+
+/***********************************************************************
+ *           wait_services
+ *
+ * Wait until the service manager answers or, with drivers set, until the services and drivers that
+ * start by themselves did so. They are started for the first program that asks. They themselves never wait.
+ */
+void wait_services( BOOL drivers )
+{
+    static const WCHAR managerW[] = {'\\','K','e','r','n','e','l','O','b','j','e','c','t','s',
+        '\\','_','_','w','i','n','e','_','s','e','r','v','i','c','e','s','_','e','v','e','n','t',0};
+    static const WCHAR driversW[] = {'\\','K','e','r','n','e','l','O','b','j','e','c','t','s',
+        '\\','_','_','w','i','n','e','_','d','r','i','v','e','r','s','_','e','v','e','n','t',0};
+    static const WCHAR servicesW[] = {'s','e','r','v','i','c','e','s','.','e','x','e',0};
+    static const WCHAR noargsW[] = {0};
+    static BOOL manager_done, drivers_done;
+    HANDLE event, process = 0;
+    unsigned int status;
+
+    if (is_system_process || drivers_done || (manager_done && !drivers)) return;
+
+    if (!manager_done)
     {
-        ERR( "failed to start wineboot %x\n", status );
-        NtClose( handles[0] );
-        return;
-    }
-    NtResumeThread( thread, NULL );
-    NtClose( thread );
-    handles[count++] = process;
+        if (!(status = open_boot_event( managerW, &event )))
+        {
+            SIZE_T size;
+            WCHAR *env = get_boot_environment( &size );
 
-wait:
-    timeout.QuadPart = (ULONGLONG)5 * 60 * 1000 * -10000;
-    if (NtWaitForMultipleObjects( count, handles, WaitAny, FALSE, &timeout ) == WAIT_TIMEOUT)
-        ERR( "boot event wait timed out\n" );
-    while (count) NtClose( handles[--count] );
+            TRACE( "starting the services\n" );
+            status = start_boot_process( servicesW, noargsW, env, size, &process );
+            free( env );
+            if (status)
+            {
+                ERR( "failed to start services %x\n", status );
+                NtClose( event );
+                return;
+            }
+        }
+        else if (status != STATUS_OBJECT_NAME_EXISTS) return;
+        wait_boot_event( event, process );
+        manager_done = TRUE;
+    }
+    if (!drivers) return;
+
+    /* the service manager holds this one from before it sets the other */
+    if (open_boot_event( driversW, &event ) == STATUS_OBJECT_NAME_EXISTS) wait_boot_event( event, 0 );
+    else NtClose( event );
+    drivers_done = TRUE;
+}
+
+
+/***********************************************************************
+ *           wait_services_for_object
+ *
+ * Whether an object that was not found may be there now, as a service or driver makes it.
+ */
+BOOL wait_services_for_object( const OBJECT_ATTRIBUTES *attr )
+{
+    static const WCHAR dosW[] = {'\\','?','?','\\'};
+    static const WCHAR dosdevicesW[] = {'\\','D','o','s','D','e','v','i','c','e','s','\\'};
+    static const WCHAR deviceW[] = {'\\','D','e','v','i','c','e','\\'};
+    static const WCHAR pipeW[] = {'p','i','p','e','\\'};
+    static const WCHAR namedpipeW[] = {'N','a','m','e','d','P','i','p','e','\\'};
+    static const WCHAR managerW[] = {'s','v','c','c','t','l'};
+    static const WCHAR plugplayW[] = {'w','i','n','e','_','p','l','u','g','p','l','a','y'};
+    const WCHAR *name;
+    SIZE_T len;
+
+    if (is_system_process || attr->RootDirectory || !attr->ObjectName) return FALSE;
+    name = attr->ObjectName->Buffer;
+    len = attr->ObjectName->Length / sizeof(WCHAR);
+
+#define SKIP(str) (len >= ARRAY_SIZE(str) && !wcsnicmp( name, str, ARRAY_SIZE(str) ) && \
+                   (name += ARRAY_SIZE(str), len -= ARRAY_SIZE(str), TRUE))
+#define IS(str) (len == ARRAY_SIZE(str) && !wcsnicmp( name, str, ARRAY_SIZE(str) ))
+    if (!SKIP( dosW ) && !SKIP( dosdevicesW ) && !SKIP( deviceW )) return FALSE;
+    if (SKIP( pipeW ) || SKIP( namedpipeW ))
+    {
+        if (IS( managerW )) wait_services( FALSE );
+        else if (IS( plugplayW )) wait_services( TRUE );
+        else return FALSE;
+        return TRUE;
+    }
+#undef SKIP
+#undef IS
+    wait_services( TRUE );
+    return TRUE;
 }
 
 

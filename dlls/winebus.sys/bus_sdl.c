@@ -201,12 +201,18 @@ static void set_hat_value(struct unix_device *iface, int index, int value)
     hid_device_set_hatswitch_y(iface, index, y);
 }
 
+/* finding haptic devices opens every input device again, which takes long, so only do it for a device that is one */
+static BOOL is_haptic( SDL_Joystick *joystick )
+{
+    return pSDL_JoystickIsHaptic( joystick ) > 0 && !pSDL_Init( SDL_INIT_HAPTIC );
+}
+
 static BOOL descriptor_add_haptic(struct sdl_device *impl, BOOL force)
 {
     USHORT i, count = 0;
     USAGE usages[16];
 
-    if (impl->axis_offset > 0 || !pSDL_JoystickIsHaptic(impl->sdl_joystick) ||
+    if (impl->axis_offset > 0 || !is_haptic(impl->sdl_joystick) ||
         !(impl->sdl_haptic = pSDL_HapticOpenFromJoystick(impl->sdl_joystick)))
         impl->effect_support = 0;
     else
@@ -1181,7 +1187,7 @@ NTSTATUS sdl_bus_init(void *args)
     pSDL_SetHintWithPriority("SteamVirtualGamepadInfo", "", SDL_HINT_OVERRIDE);
     unsetenv("SteamVirtualGamepadInfo");
 
-    if (pSDL_Init(SDL_INIT_GAMECONTROLLER | SDL_INIT_HAPTIC) < 0)
+    if (pSDL_Init(SDL_INIT_GAMECONTROLLER) < 0)
     {
         ERR("could not init SDL: %s\n", pSDL_GetError());
         goto failed;

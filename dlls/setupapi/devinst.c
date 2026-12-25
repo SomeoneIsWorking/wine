@@ -2412,6 +2412,13 @@ HDEVINFO WINAPI SetupDiGetClassDevsW(const GUID *class, LPCWSTR enumstr, HWND pa
             NULL);
 }
 
+/* The devices of services and drivers are only there once those run. */
+static void wait_drivers(void)
+{
+    ULONG drivers = TRUE;
+    NtSetInformationProcess( GetCurrentProcess(), ProcessWineWaitServices, &drivers, sizeof(drivers) );
+}
+
 /***********************************************************************
  *              SetupDiGetClassDevsExW (SETUPAPI.@)
  */
@@ -2444,10 +2451,14 @@ HDEVINFO WINAPI SetupDiGetClassDevsExW(const GUID *class, PCWSTR enumstr, HWND p
         if (machine && *machine)
             FIXME("%s: unimplemented for remote machines\n",
                     debugstr_w(machine));
-        else if (flags & DIGCF_DEVICEINTERFACE)
-            SETUPDI_EnumerateInterfaces(set, class, enumstr, flags);
         else
-            SETUPDI_EnumerateDevices(set, class, enumstr, flags);
+        {
+            wait_drivers();
+            if (flags & DIGCF_DEVICEINTERFACE)
+                SETUPDI_EnumerateInterfaces(set, class, enumstr, flags);
+            else
+                SETUPDI_EnumerateDevices(set, class, enumstr, flags);
+        }
     }
     return set;
 }

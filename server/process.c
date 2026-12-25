@@ -1853,6 +1853,14 @@ DECL_HANDLER(make_process_system)
         LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
             release_thread_desktop( thread, 0 );
         process->is_system = 1;
+        /* it serves every program and not only the one that happened to start it */
+        if (process->job)
+        {
+            release_job_process( process );
+            list_remove( &process->job_entry );
+            release_object( process->job );
+            process->job = NULL;
+        }
         if (!--user_processes && !shutdown_stage && master_socket_timeout != TIMEOUT_INFINITE)
             shutdown_timeout = add_timeout_user( master_socket_timeout, server_shutdown_timeout, NULL );
     }

@@ -1296,12 +1296,27 @@ static DWORD WINAPI process_monitor_thread_proc( void *arg )
     return 0;
 }
 
+/* Open one of the events ntdll waits for in programs that need services or drivers. */
+static HANDLE open_boot_event(const WCHAR *name)
+{
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING str;
+    HANDLE event = NULL;
+    NTSTATUS status;
+
+    RtlInitUnicodeString(&str, name);
+    InitializeObjectAttributes(&attr, &str, OBJ_OPENIF, 0, NULL);
+    if ((status = NtCreateEvent(&event, EVENT_ALL_ACCESS, &attr, NotificationEvent, FALSE)) &&
+        status != STATUS_OBJECT_NAME_EXISTS)
+        WINE_ERR("Failed to create %s, status %#lx.\n", wine_dbgstr_w(name), status);
+    return event;
+}
+
 int __cdecl main(int argc, char *argv[])
 {
-    static const WCHAR svcctl_started_event[] = SVCCTL_STARTED_EVENT;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION job_limit;
     JOBOBJECT_ASSOCIATE_COMPLETION_PORT port_info;
-    HANDLE started_event, process_monitor_thread;
+    HANDLE manager_event, drivers_event, process_monitor_thread;
     DWORD err;
 
     job_object = CreateJobObjectW(NULL, NULL);
@@ -1321,7 +1336,8 @@ int __cdecl main(int argc, char *argv[])
         return GetLastError();
     }
 
-    started_event = CreateEventW(NULL, TRUE, FALSE, svcctl_started_event);
+    manager_event = open_boot_event(L"\\KernelObjects\\__wine_services_event");
+    drivers_event = open_boot_event(L"\\KernelObjects\\__wine_drivers_event");
 
     err = RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\ServiceCurrent", 0,
         NULL, REG_OPTION_VOLATILE, KEY_SET_VALUE | KEY_QUERY_VALUE, NULL,
@@ -1337,9 +1353,10 @@ int __cdecl main(int argc, char *argv[])
         return err;
     if ((err = RPC_Init()) == ERROR_SUCCESS)
     {
+        SetEvent(manager_event);
         scmdatabase_autostart_services(active_database);
         process_monitor_thread = CreateThread(NULL, 0, process_monitor_thread_proc, NULL, 0, NULL);
-        SetEvent(started_event);
+        SetEvent(drivers_event);
         WaitForSingleObject(exit_event, INFINITE);
         PostQueuedCompletionStatus(job_completion_port, 0, 0, NULL);
         WaitForSingleObject(process_monitor_thread, INFINITE);

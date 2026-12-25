@@ -192,6 +192,7 @@ extern USHORT *uctable;
 extern USHORT *lctable;
 extern SIZE_T startup_info_size;
 extern BOOL is_prefix_bootstrap;
+extern BOOL is_system_process;
 extern int main_argc;
 extern char **main_argv;
 extern WCHAR **main_wargv;
@@ -226,6 +227,8 @@ extern BOOL handle_cpuid_fault( ULONG_PTR *pc, ULONG_PTR *ax, ULONG_PTR *bx, ULO
 extern void emulate_cpuid(void);
 
 extern void init_environment(void);
+extern void wait_services( BOOL drivers );
+extern BOOL wait_services_for_object( const OBJECT_ATTRIBUTES *attr );
 extern void init_startup_info(void);
 extern void *create_startup_info( const UNICODE_STRING *nt_image, ULONG process_flags,
                                   const RTL_USER_PROCESS_PARAMETERS *params,

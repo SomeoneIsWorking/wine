@@ -75,6 +75,13 @@ static struct key_cache
     { HKEY_LOCAL_MACHINE, enum_rootW, ARRAY_SIZE(enum_rootW) - 1, (HKEY)-1 },
 };
 
+/* The devices of services and drivers are only there once those run. */
+static void wait_drivers(void)
+{
+    ULONG drivers = TRUE;
+    NtSetInformationProcess( GetCurrentProcess(), ProcessWineWaitServices, &drivers, sizeof(drivers) );
+}
+
 static HKEY cache_root_key( HKEY root, const WCHAR *key, const WCHAR **path )
 {
     HKEY hkey;
@@ -83,6 +90,7 @@ static HKEY cache_root_key( HKEY root, const WCHAR *key, const WCHAR **path )
     {
         if (entry->root != root) continue;
         if (wcsnicmp( key, entry->prefix, entry->prefix_len )) continue;
+        if (entry->prefix != control_classW) wait_drivers();
         if (path) *path = key + entry->prefix_len;
 
         if (entry->hkey != (HKEY)-1 || RegOpenKeyExW( root, entry->prefix, 0, KEY_ALL_ACCESS, &hkey )) return entry->hkey;
