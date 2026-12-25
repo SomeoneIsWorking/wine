@@ -77,6 +77,7 @@
 #include "winnt.h"
 #include "winioctl.h"
 #include "wine/server.h"
+#include "wine/server_census.h"
 #include "wine/debug.h"
 #include "unix_private.h"
 #include "ddk/wdm.h"
@@ -108,6 +109,7 @@ sigset_t server_block_set;  /* signals to block during server calls */
 static int fd_socket = -1;  /* socket to exchange file descriptors with the server */
 static int initial_cwd = -1;
 static pid_t server_pid;
+static struct server_census *census;  /* counts of the requests, when asked for */
 pthread_mutex_t fd_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* atomically exchange a 64-bit value */
@@ -292,14 +294,18 @@ static inline unsigned int wait_reply( struct __server_request_info *req )
 unsigned int server_call_unlocked( void *req_ptr )
 {
     struct __server_request_info * const req = req_ptr;
+    enum request code = req->u.req.request_header.req;
+    uint64_t begin = 0;
     unsigned int ret;
 
+    if (census) begin = server_census_begin( census, code );
     FTRACE_BLOCK_START("req %s", req->name)
     TRACE_(client)("%s start\n", req->name); \
     if (!(ret = send_request( req )))
         ret = wait_reply( req );
     TRACE_(client)("%s end\n", req->name);
     FTRACE_BLOCK_END()
+    if (census) server_census_end( census, code, begin );
     return ret;
 }
 
@@ -1634,6 +1640,8 @@ size_t server_init_process(void)
         fd_socket = server_connect();
     }
 
+    census = server_census_open( main_argc > 1 ? main_argv[1] : main_argv[0], SERVER_PROTOCOL_VERSION, 0 );
+
     /* setup the signal mask */
     sigemptyset( &server_block_set );
     sigaddset( &server_block_set, SIGALRM );
@@ -1776,6 +1784,8 @@ void server_init_process_done(void)
 
     /* always send the native TEB */
     if (!(teb = NtCurrentTeb64())) teb = NtCurrentTeb();
+
+    if (census) census->ready = server_census_time();
 
     /* Signal the parent process to continue */
     SERVER_START_REQ( init_process_done )

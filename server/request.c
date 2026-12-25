@@ -61,6 +61,7 @@
 #include "security.h"
 #include "handle.h"
 #include "request_handlers.h"
+#include "wine/server_census.h"
 
 /* Some versions of glibc don't define this */
 #ifndef SCM_RIGHTS
@@ -126,6 +127,7 @@ int server_dir_fd = -1;    /* file descriptor for the server dir */
 int config_dir_fd = -1;    /* file descriptor for the config dir */
 
 static struct master_socket *master_socket;  /* the master socket object */
+static struct server_census *census;  /* counts of the requests, when asked for */
 static struct timeout_user *master_timeout;
 
 /* complain about a protocol error and terminate the client connection */
@@ -293,6 +295,7 @@ static void call_req_handler( struct thread *thread )
 {
     union generic_reply reply;
     enum request req = thread->req.request_header.req;
+    uint64_t begin = 0;
 
     current = thread;
     current->reply_size = 0;
@@ -300,6 +303,7 @@ static void call_req_handler( struct thread *thread )
     memset( &reply, 0, sizeof(reply) );
 
     if (debug_level) trace_request();
+    if (census) begin = server_census_begin( census, req );
 
     if (req < REQ_NB_REQUESTS)
         req_handlers[req]( &current->req, &reply );
@@ -322,6 +326,7 @@ static void call_req_handler( struct thread *thread )
         }
     }
     current = NULL;
+    if (census) server_census_end( census, req, begin );
 }
 
 /* read a request from a thread */
@@ -928,6 +933,7 @@ void open_master_socket(void)
     /* init the process tracing mechanism */
     init_tracing_mechanism();
     close( fd );
+    census = server_census_open( "wineserver", SERVER_PROTOCOL_VERSION, 1 );
 }
 
 /* master socket timer expiration handler */
