@@ -1708,6 +1708,17 @@ static WCHAR *get_boot_environment( SIZE_T *pos )
 
 BOOL is_system_process = FALSE;
 
+/* A service that is starting is waited for by the service manager, so it cannot wait for the others. */
+static BOOL is_service_process(void)
+{
+    static const WCHAR winstationW[] = {'_','_','w','i','n','e','s','e','r','v','i','c','e','_',
+        'w','i','n','s','t','a','t','i','o','n'};
+    const UNICODE_STRING *desktop = &NtCurrentTeb()->Peb->ProcessParameters->Desktop;
+
+    return desktop->Length >= sizeof(winstationW) && !memcmp( desktop->Buffer, winstationW, sizeof(winstationW) );
+}
+
+
 /***********************************************************************
  *           wait_services
  *
@@ -1727,6 +1738,7 @@ void wait_services( BOOL drivers )
     unsigned int status;
 
     if (is_system_process || drivers_done || (manager_done && !drivers)) return;
+    if (is_service_process()) return;
 
     if (!manager_done)
     {

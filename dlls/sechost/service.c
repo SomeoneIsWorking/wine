@@ -242,6 +242,13 @@ void __RPC_USER SVCCTL_HANDLEW_unbind( SVCCTL_HANDLEW name, handle_t h )
     RpcBindingFree( &h );
 }
 
+/* The service manager answers before the services that start by themselves run, so what depends on them waits. */
+static void wait_autostart(void)
+{
+    ULONG drivers = TRUE;
+    NtSetInformationProcess( GetCurrentProcess(), ProcessWineWaitServices, &drivers, sizeof(drivers) );
+}
+
 static BOOL set_error( DWORD err )
 {
     if (err) SetLastError( err );
@@ -1060,6 +1067,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH StartServiceW( SC_HANDLE service, DWORD argc, cons
 
     TRACE( "%p %lu %p\n", service, argc, argv );
 
+    wait_autostart();
     __TRY
     {
         err = svcctl_StartServiceW( service, argc, argv );
@@ -1153,6 +1161,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH QueryServiceStatusEx( SC_HANDLE service, SC_STATUS
         return TRUE;
     }
 
+    wait_autostart();
     __TRY
     {
         err = svcctl_QueryServiceStatusEx( service, level, buffer, size, ret_size );
@@ -1190,6 +1199,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH EnumServicesStatusExW( SC_HANDLE manager, SC_ENUM_
     buflen = max( size, sizeof(*services) );
     if (!(buf = malloc( buflen ))) return set_error( ERROR_NOT_ENOUGH_MEMORY );
 
+    wait_autostart();
     __TRY
     {
         err = svcctl_EnumServicesStatusExW( manager, SC_ENUM_PROCESS_INFO, type, state, buf, buflen, needed,
