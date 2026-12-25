@@ -51,11 +51,11 @@ WINE_DECLARE_DEBUG_CHANNEL(imports);
 
 #ifdef __i386__
 static const WCHAR pe_dir[] = L"\\i386-windows";
-#elif defined __x86_64__
+#elif defined __x86_64__ && !defined __arm64ec__
 static const WCHAR pe_dir[] = L"\\x86_64-windows";
 #elif defined __arm__
 static const WCHAR pe_dir[] = L"\\arm-windows";
-#elif defined __aarch64__
+#elif defined __aarch64__ || defined __arm64ec__
 static const WCHAR pe_dir[] = L"\\aarch64-windows";
 #else
 static const WCHAR pe_dir[] = L"";
