@@ -35,6 +35,17 @@
 #define SERVER_CENSUS_MAGIC     0x31534e4353455257ull  /* "WRESCNS1" */
 #define SERVER_CENSUS_REQUESTS  512
 
+/* The last places count what a client's select requests were for. */
+enum server_census_select
+{
+    SERVER_CENSUS_SELECT_POLL = SERVER_CENSUS_REQUESTS - 8,  /* only look for a call queued to the thread */
+    SERVER_CENSUS_SELECT_SLEEP,                              /* sleep until one comes */
+    SERVER_CENSUS_SELECT_SUSPEND,                            /* the thread was suspended */
+    SERVER_CENSUS_SELECT_ONE,                                /* wait for one object */
+    SERVER_CENSUS_SELECT_SEVERAL,
+    SERVER_CENSUS_SELECT_OTHER,
+};
+
 struct server_census
 {
     uint64_t magic;
@@ -86,6 +97,11 @@ static inline struct server_census *server_census_open( const char *name, unsign
     if (name) snprintf( census->name, sizeof(census->name), "%s", name );
     __atomic_store_n( &census->magic, SERVER_CENSUS_MAGIC, __ATOMIC_RELEASE );
     return census;
+}
+
+static inline void server_census_note( struct server_census *census, unsigned int place )
+{
+    __atomic_fetch_add( &census->requests[place].count, 1, __ATOMIC_RELAXED );
 }
 
 static inline uint64_t server_census_begin( struct server_census *census, unsigned int req )

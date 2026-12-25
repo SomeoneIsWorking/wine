@@ -728,6 +728,18 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
 }
 
 
+/* tell the census what a select request is for */
+static void note_select( const union select_op *select_op, data_size_t size, timeout_t timeout, BOOL suspended )
+{
+    if (suspended) server_census_note( census, SERVER_CENSUS_SELECT_SUSPEND );
+    else if (!size) server_census_note( census, timeout ? SERVER_CENSUS_SELECT_SLEEP : SERVER_CENSUS_SELECT_POLL );
+    else if (select_op->op != SELECT_WAIT && select_op->op != SELECT_WAIT_ALL)
+        server_census_note( census, SERVER_CENSUS_SELECT_OTHER );
+    else if (size == offsetof( union select_op, wait.handles[1] )) server_census_note( census, SERVER_CENSUS_SELECT_ONE );
+    else server_census_note( census, SERVER_CENSUS_SELECT_SEVERAL );
+}
+
+
 /***********************************************************************
  *              server_select
  */
@@ -755,6 +767,7 @@ unsigned int server_select( const union select_op *select_op, data_size_t size, 
         pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
         for (;;)
         {
+            if (census) note_select( select_op, size, abs_timeout, !!context );
             SERVER_START_REQ( select )
             {
                 req->flags    = flags;

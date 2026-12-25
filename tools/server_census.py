@@ -77,6 +77,10 @@ CASE_ROUNDS = 1000
 CASE_PROCESSES = 3
 
 
+# What select requests were for, counted in the last places (enum server_census_select).
+SELECTS = ("look for queued calls", "sleep until a queued call", "suspended", "one object", "several objects", "other")
+
+
 class Refused(Exception):
     pass
 
@@ -107,12 +111,14 @@ class Counts:
         self.name = head[7].split(b"\0")[0].decode(errors="replace").replace("\\", "/").rsplit("/", 1)[-1]
         numbers = BODY.unpack_from(data, HEAD.size)
         self.requests = {
-            i: numbers[3 * i : 3 * i + 3] for i in range(REQUESTS) if any(numbers[3 * i : 3 * i + 3])
+            i: numbers[3 * i : 3 * i + 3] for i in range(REQUESTS - 8) if any(numbers[3 * i : 3 * i + 3])
         }
+        self.selects = [numbers[3 * (REQUESTS - 8 + i)] for i in range(len(SELECTS))]
 
     def since(self, before):
         """Only what came after `before`, an earlier look at the same process; its longest wait is not known."""
         if before:
+            self.selects = [now - old for now, old in zip(self.selects, before.selects)]
             self.requests = {
                 number: (count - old[0], spent - old[1], 0)
                 for number, (count, spent, _) in self.requests.items()
@@ -154,6 +160,7 @@ class Report:
                 )
         self.clients = [counts for counts in looked.values() if not counts.is_server]
         self.servers = [counts for counts in looked.values() if counts.is_server]
+        self.selects = [sum(each) for each in zip(*(counts.selects for counts in self.clients))]
         self.rows = {}
         for side, all_counts in (("client", self.clients), ("server", self.servers)):
             for counts in all_counts:
@@ -218,10 +225,16 @@ class Report:
         if len(ranked) > top:
             rest = sum(row["client"] for _, row in ranked[top:])
             yield f"  {len(ranked) - top} other kinds {' ' * 17} {rest:9d}"
+        if any(self.selects):
+            yield ""
+            yield "  select was asked to             requests"
+            for name, count in zip(SELECTS, self.selects):
+                yield f"  {name:30} {count:9d}"
 
     def data(self):
         return {
             "title": self.title, "seconds": self.seconds, "requests": self.rows, "areas": dict(self.areas()),
+            "selects": dict(zip(SELECTS, self.selects)),
             "processes": [
                 {"name": c.name, "pid": c.pid, "server": bool(c.is_server), "start": c.start, "ready": c.ready,
                  "last": c.last, "requests": c.count, "waited": c.spent}
