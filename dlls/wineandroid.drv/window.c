@@ -463,6 +463,11 @@ static int process_events( DWORD mask )
             NtUserPostMessage( event->data.surface.hwnd, WM_ANDROID_REFRESH, event->data.surface.client, 0 );
             break;
 
+        case RESTORE_WINDOW:
+            TRACE( "RESTORE_WINDOW %p\n", event->data.restore.hwnd );
+            NtUserPostMessage( event->data.restore.hwnd, WM_SYSCOMMAND, SC_RESTORE, 0 );
+            break;
+
         case MOTION_EVENT:
             {
                 if (event->data.motion.input.mi.dwFlags & (MOUSEEVENTF_LEFTDOWN|MOUSEEVENTF_RIGHTDOWN|MOUSEEVENTF_MIDDLEDOWN))

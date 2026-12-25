@@ -189,6 +189,7 @@ enum event_type
     SURFACE_CHANGED,
     MOTION_EVENT,
     KEYBOARD_EVENT,
+    RESTORE_WINDOW,
 };
 
 union event_data
@@ -226,6 +227,11 @@ union event_data
         UINT            lock_state;
         INPUT           input;
     } kbd;
+    struct
+    {
+        enum event_type type;
+        HWND            hwnd;
+    } restore;
 };
 
 int send_event( const union event_data *data );

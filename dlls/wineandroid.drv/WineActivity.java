@@ -831,6 +831,7 @@ public class WineActivity extends Activity
         static protected final int HWND_MESSAGE = 0xfffffffd;
         static protected final int SWP_NOZORDER = 0x04;
         static protected final int WS_VISIBLE = 0x10000000;
+        static protected final int WS_MINIMIZE = 0x20000000;
 
         protected int hwnd;
         protected int owner;
@@ -973,7 +974,7 @@ public class WineActivity extends Activity
             this.client_rect = client_rect;
             this.style = style;
             this.owner = owner;
-            visible = (style & WS_VISIBLE) != 0;
+            visible = (style & (WS_VISIBLE | WS_MINIMIZE)) == WS_VISIBLE;
 
             Log.i( LOGTAG, String.format( "pos changed hwnd %08x after %08x owner %08x style %08x win %s client %s visible %s flags %08x",
                                           hwnd, insert_after, owner, style, window_rect, client_rect, visible_rect, flags ));
@@ -986,8 +987,8 @@ public class WineActivity extends Activity
                                          visible_rect.right, visible_rect.bottom );
                 if (parent != null)
                 {
-                    if (!was_visible && (style & WS_VISIBLE) != 0) add_view_to_parent();
-                    else if (was_visible && (style & WS_VISIBLE) == 0) remove_view_from_parent();
+                    if (!was_visible && visible) add_view_to_parent();
+                    else if (was_visible && !visible) remove_view_from_parent();
                     else if (visible && (flags & SWP_NOZORDER) == 0) sync_views_zorder();
                 }
                 else if (this == desktop_window) top_view.fit_desktop();

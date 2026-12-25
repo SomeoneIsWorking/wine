@@ -43,6 +43,7 @@
 #include "ddk/wdm.h"
 #include "android.h"
 #include "buffer_cache.h"
+#include "minimized.h"
 #include "wine/server.h"
 #include "wine/debug.h"
 
@@ -117,6 +118,7 @@ struct native_win_data
     int                         api;
     int                         buffer_format;
     int                         swap_interval;
+    int                         parent_hwnd;
 };
 
 /* wrapper for a native window in the context of the client (non-Java) process */
@@ -246,6 +248,20 @@ struct ioctl_android_set_cursor
 };
 
 static struct native_win_data *data_map[65536];
+static struct toplevel_list toplevels;
+static int desktop_hwnd;
+
+/* there is no taskbar to bring a minimized window back with */
+static void restore_window( unsigned int hwnd )
+{
+    union event_data event;
+
+    if (!hwnd) return;
+    memset( &event, 0, sizeof(event) );
+    event.type = RESTORE_WINDOW;
+    event.restore.hwnd = LongToHandle( hwnd );
+    send_event( &event );
+}
 
 static struct native_win_data *get_native_win_data( HWND hwnd )
 {
@@ -472,10 +488,13 @@ static int createWindow_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD out
     static jmethodID method;
     jobject object;
     struct ioctl_android_create_window *res = data;
+    struct native_win_data *win_data;
 
     if (in_size < sizeof(*res)) return -EINVAL;
 
-    if (!create_native_win_data( LongToHandle(res->hdr.hwnd) )) return -ENOMEM;
+    if (!(win_data = create_native_win_data( LongToHandle(res->hdr.hwnd) ))) return -ENOMEM;
+    win_data->parent_hwnd = res->parent;
+    if (res->is_desktop) desktop_hwnd = res->hdr.hwnd;
 
     LOG( TRACE, "hwnd %08x parent %08x\n", res->hdr.hwnd, res->parent );
 
@@ -518,6 +537,7 @@ static int destroyWindow_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD ou
 
     (*env)->CallVoidMethod( env, object, method, res->hdr.hwnd );
     if (win_data) free_native_win_data( win_data );
+    restore_window( toplevel_destroyed( &toplevels, res->hdr.hwnd ));
     return 0;
 }
 
@@ -526,6 +546,7 @@ static int windowPosChanged_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD
     static jmethodID method;
     jobject object;
     struct ioctl_android_window_pos_changed *res = data;
+    struct native_win_data *win_data;
 
     if (in_size < sizeof(*res)) return -EINVAL;
 
@@ -540,6 +561,10 @@ static int windowPosChanged_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD
                             res->window_rect.left, res->window_rect.top, res->window_rect.right, res->window_rect.bottom,
                             res->client_rect.left, res->client_rect.top, res->client_rect.right, res->client_rect.bottom,
                             res->visible_rect.left, res->visible_rect.top, res->visible_rect.right, res->visible_rect.bottom );
+    if ((win_data = get_ioctl_native_win_data( &res->hdr )) && win_data->parent_hwnd == desktop_hwnd)
+        restore_window( toplevel_changed( &toplevels, res->hdr.hwnd, res->style & WS_VISIBLE, res->style & WS_MINIMIZE,
+                                          res->visible_rect.right - res->visible_rect.left,
+                                          res->visible_rect.bottom - res->visible_rect.top ));
     return 0;
 }
 
@@ -824,6 +849,8 @@ static int setWindowParent_ioctl( JNIEnv* env, void *data, DWORD in_size, DWORD 
     if (!(object = load_java_method( env, &method, "setParent", "(II)V" ))) return -ENOSYS;
 
     (*env)->CallVoidMethod( env, object, method, res->hdr.hwnd, res->parent );
+    win_data->parent_hwnd = res->parent;
+    if (res->parent != desktop_hwnd) restore_window( toplevel_destroyed( &toplevels, res->hdr.hwnd ));
     return 0;
 }
 
