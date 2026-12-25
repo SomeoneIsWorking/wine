@@ -808,6 +808,36 @@ static AudioDeviceID dev_id_from_device(const char *device)
     return id;
 }
 
+/* Has the device take one period at a time. Its own size, commonly 512 frames, is longer than the 10 ms programs mix at
+ * once, so they had to mix twice in a row now and then. The size is this process' own. */
+static void set_device_period(AudioDeviceID dev_id, EDataFlow flow, REFERENCE_TIME period)
+{
+    AudioObjectPropertyAddress addr;
+    AudioValueRange range;
+    UInt32 size, frames;
+    Float64 rate;
+    OSStatus sc;
+
+    addr.mScope = get_scope(flow);
+    addr.mElement = 0;
+
+    addr.mSelector = kAudioDevicePropertyNominalSampleRate;
+    size = sizeof(rate);
+    sc = AudioObjectGetPropertyData(dev_id, &addr, 0, NULL, &size, &rate);
+    if(sc == noErr){
+        addr.mSelector = kAudioDevicePropertyBufferFrameSizeRange;
+        size = sizeof(range);
+        sc = AudioObjectGetPropertyData(dev_id, &addr, 0, NULL, &size, &range);
+    }
+    if(sc == noErr){
+        frames = max(range.mMinimum, min(muldiv(period, rate, 10000000), range.mMaximum));
+        addr.mSelector = kAudioDevicePropertyBufferFrameSize;
+        sc = AudioObjectSetPropertyData(dev_id, &addr, 0, NULL, sizeof(frames), &frames);
+    }
+    if(sc != noErr)
+        WARN("Couldn't set the device's period: %x\n", (int)sc);
+}
+
 static NTSTATUS unix_create_stream(void *args)
 {
     struct create_stream_params *params = args;
@@ -844,6 +874,8 @@ static NTSTATUS unix_create_stream(void *args)
         params->result = AUDCLNT_E_DEVICE_INVALIDATED;
         goto end;
     }
+
+    set_device_period(stream->dev_id, stream->flow, stream->period);
 
     params->result = ca_setup_audiounit(stream->flow, stream->unit, stream->fmt, &stream->dev_desc, &stream->converter);
     if(FAILED(params->result)) goto end;
