@@ -2546,7 +2546,21 @@ typedef enum
     VmPhysicalContiguityInformation,
     VmVirtualMachinePrepopulateInformation,
     VmRemoveFromWorkingSetInformation,
+#ifdef __WINESRC__
+    VmWineWriteTrapInformation = 1000,
+#endif
 } VIRTUAL_MEMORY_INFORMATION_CLASS, *PVIRTUAL_MEMORY_INFORMATION_CLASS;
+
+#ifdef __WINESRC__
+/* An x86 emulator has writes to the ranges raise an access violation, whatever else shares their host pages, without
+ * changing the protections the program sees. A trap is lifted for whole host pages. */
+typedef struct _MEMORY_WINE_WRITE_TRAP
+{
+    ULONG Trap;         /* in: set the trap or lift it */
+    ULONG Granularity;  /* out: size of a host page */
+    ULONG Writable;     /* out: whether all of the last range can be written now */
+} MEMORY_WINE_WRITE_TRAP;
+#endif
 
 typedef struct _MEMORY_RANGE_ENTRY
 {

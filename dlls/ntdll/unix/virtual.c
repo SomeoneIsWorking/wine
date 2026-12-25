@@ -246,6 +246,7 @@ static const size_t view_block_size = 0x100000;
 static BOOL force_exec_prot;  /* whether to force PROT_EXEC on all PROT_READ mmaps */
 static BOOL write_exec_disallowed;  /* whether PROT_WRITE | PROT_EXEC is disallowed by the OS */
 static BOOL enable_write_exceptions;  /* raise exception on writes to executable memory */
+static BOOL write_traps_used;  /* an emulator has set VmWineWriteTrapInformation */
 
 static UINT_PTR *mem_areas;
 static const UINT_PTR initial_mem_areas[] = { 0, ~(UINT_PTR)0 };
@@ -1191,6 +1192,28 @@ static const char *get_prot_str( BYTE prot )
     buffer[4] = (prot & VPROT_EXEC) ? 'x' : '-';
     buffer[5] = 0;
     return buffer;
+}
+
+
+/***********************************************************************
+ *           set_page_vprot_write_trap
+ *
+ * Set VPROT_WRITEWATCH on the committed pages of a range that can be written.
+ */
+static void set_page_vprot_write_trap( const void *addr, size_t size )
+{
+#ifdef _WIN64 /* only supported on 64-bit so assume 2-level table */
+    size_t idx = (size_t)addr >> page_shift;
+    size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+
+    for ( ; idx < end; idx++)
+    {
+        BYTE *ptr = pages_vprot[idx >> pages_vprot_shift];
+        if (!ptr) continue;
+        ptr += idx & pages_vprot_mask;
+        if ((*ptr & VPROT_COMMITTED) && (*ptr & (VPROT_WRITE | VPROT_WRITECOPY))) *ptr |= VPROT_WRITEWATCH;
+    }
+#endif
 }
 
 
@@ -4943,6 +4966,20 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct 
 
 
 /***********************************************************************
+ *           is_write_trapped
+ *
+ * Check if VPROT_WRITEWATCH in a host page comes from VmWineWriteTrapInformation. virtual_mutex must be held.
+ */
+static BOOL is_write_trapped( const void *page )
+{
+    struct file_view *view;
+
+    if (!write_traps_used || enable_write_exceptions) return FALSE;
+    return (view = find_view( page, 0 )) && !(view->protect & VPROT_WRITEWATCH);
+}
+
+
+/***********************************************************************
  *           virtual_handle_fault
  */
 NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, void *stack )
@@ -4999,6 +5036,13 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
     }
     else if (err == EXCEPTION_WRITE_FAULT)
     {
+        if ((vprot & VPROT_WRITEWATCH) && is_write_trapped( page ))
+        {
+            /* a system call can't go through the emulator, let it write */
+            if (is_inside_syscall( data, (ULONG_PTR)stack ) &&
+                !mprotect_range( page, host_page_size, 0, VPROT_WRITEWATCH )) ret = STATUS_SUCCESS;
+            goto done;
+        }
         if (vprot & VPROT_WRITEWATCH)
         {
             if (enable_write_exceptions && is_vprot_exec_write( vprot ) && !data->allow_writes)
@@ -5033,9 +5077,7 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
             ret = STATUS_SUCCESS;
         }
     }
-#ifdef WX_EXCLUSIVE_HOST
 done:
-#endif
     mutex_unlock( &virtual_mutex );
     rec->ExceptionCode = ret;
     return ret;
@@ -7259,7 +7301,13 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
 {
     unsigned int status;
 
-    if (virtual_check_buffer_for_read( buffer, size ))
+    if (process == GetCurrentProcess() && virtual_check_buffer_for_read( buffer, size ) &&
+        !virtual_uninterrupted_write_memory( addr, buffer, size ))
+    {
+        /* a store of its own is seen by whatever watches the process' memory */
+        status = STATUS_SUCCESS;
+    }
+    else if (virtual_check_buffer_for_read( buffer, size ))
     {
         SERVER_START_REQ( write_process_memory )
         {
@@ -7379,6 +7427,63 @@ static NTSTATUS set_dirty_state_information( ULONG_PTR count, MEMORY_RANGE_ENTRY
     return ret;
 }
 
+static NTSTATUS set_write_trap_information( ULONG_PTR count, MEMORY_RANGE_ENTRY *addresses,
+                                            MEMORY_WINE_WRITE_TRAP *info )
+{
+    ULONG_PTR i;
+    sigset_t sigset;
+    NTSTATUS ret = STATUS_SUCCESS;
+
+    info->Granularity = host_page_size;
+    info->Writable = FALSE;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    for (i = 0; i < count; i++)
+    {
+        char *base = ROUND_ADDR( addresses[i].VirtualAddress, page_mask );
+        SIZE_T offset, size = ROUND_SIZE( addresses[i].VirtualAddress, addresses[i].NumberOfBytes, page_mask );
+        struct file_view *view = find_view( base, size );
+
+        if (!view)
+        {
+            ret = STATUS_MEMORY_NOT_ALLOCATED;
+            break;
+        }
+        /* the program's own write watches and the emulator's code buffers use the same flag */
+        if (enable_write_exceptions || (view->protect & VPROT_WRITEWATCH)
+#ifdef WX_EXCLUSIVE_HOST
+            || is_jit_view( view )
+#endif
+            )
+        {
+            ret = STATUS_NOT_SUPPORTED;
+            break;
+        }
+        if (info->Trap)
+        {
+            write_traps_used = TRUE;
+            set_page_vprot_write_trap( base, size );
+        }
+        else
+        {
+            size = ROUND_SIZE( base, size, host_page_mask );
+            base = ROUND_ADDR( base, host_page_mask );
+            set_page_vprot_bits( base, size, 0, VPROT_WRITEWATCH );
+        }
+        if (mprotect_range( base, size, 0, 0 ))
+        {
+            ret = STATUS_ACCESS_DENIED;
+            break;
+        }
+        base = ROUND_ADDR( base, host_page_mask );
+        info->Writable = TRUE;
+        for (offset = 0; offset < size; offset += host_page_size)
+            if (!(get_unix_prot( get_host_page_vprot( base + offset )) & PROT_WRITE)) info->Writable = FALSE;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return ret;
+}
+
 /***********************************************************************
  *           NtSetInformationVirtualMemory   (NTDLL.@)
  *           ZwSetInformationVirtualMemory   (NTDLL.@)
@@ -7407,6 +7512,13 @@ NTSTATUS WINAPI NtSetInformationVirtualMemory( HANDLE process,
         if (*(ULONG *)ptr) return STATUS_INVALID_PARAMETER_5;
         if (!count) return STATUS_INVALID_PARAMETER_3;
         return set_dirty_state_information( count, addresses );
+
+    case VmWineWriteTrapInformation:
+        if (process != GetCurrentProcess()) return STATUS_NOT_SUPPORTED;
+        if (!ptr) return STATUS_INVALID_PARAMETER_5;
+        if (size != sizeof(MEMORY_WINE_WRITE_TRAP)) return STATUS_INVALID_PARAMETER_6;
+        if (!count) return STATUS_INVALID_PARAMETER_3;
+        return set_write_trap_information( count, addresses, ptr );
 
     default:
         FIXME("(%p,info_class=%d,%lu,%p,%p,%u) Unknown information class\n",
