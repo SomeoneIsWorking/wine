@@ -1831,8 +1831,9 @@ DECL_HANDLER(get_process_idle_event)
 /* make the current process a system process */
 DECL_HANDLER(make_process_system)
 {
-    struct process *process;
+    struct process *process, *parent;
     struct thread *thread;
+    int started_by_system = 0;
 
     if (!shutdown_event)
     {
@@ -1853,8 +1854,15 @@ DECL_HANDLER(make_process_system)
         LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
             release_thread_desktop( thread, 0 );
         process->is_system = 1;
-        /* it serves every program and not only the one that happened to start it */
-        if (process->job)
+        /* started by a program, it serves all of them, so it does not stay in that program's job;
+         * what a system process starts stays in the job the system process follows it with */
+        if ((parent = get_process_from_id( process->parent_id )))
+        {
+            started_by_system = parent->is_system;
+            release_object( parent );
+        }
+        else clear_error();
+        if (process->job && !started_by_system)
         {
             release_job_process( process );
             list_remove( &process->job_entry );

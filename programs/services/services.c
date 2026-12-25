@@ -406,6 +406,14 @@ static BOOL is_root_pnp_service(HDEVINFO set, const struct service_entry *servic
     return FALSE;
 }
 
+static BOOL starts_with_manager(HDEVINFO set, const struct service_entry *service)
+{
+    if (service->config.dwStartType <= SERVICE_AUTO_START) return TRUE;
+    /* it always runs on Windows, and anti-cheat drivers look for its process */
+    if (!wcsicmp(service->name, L"SamSs")) return TRUE;
+    return set != INVALID_HANDLE_VALUE && is_root_pnp_service(set, service);
+}
+
 static void scmdatabase_autostart_services(struct scmdatabase *db)
 {
     struct service_entry **services_list;
@@ -426,10 +434,7 @@ static void scmdatabase_autostart_services(struct scmdatabase *db)
 
     LIST_FOR_EACH_ENTRY(service, &db->services, struct service_entry, entry)
     {
-        if (service->config.dwStartType == SERVICE_BOOT_START ||
-            service->config.dwStartType == SERVICE_SYSTEM_START ||
-            service->config.dwStartType == SERVICE_AUTO_START ||
-            (set != INVALID_HANDLE_VALUE && is_root_pnp_service(set, service)))
+        if (starts_with_manager(set, service))
         {
             if (i+1 >= size)
             {
