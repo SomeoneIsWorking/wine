@@ -471,21 +471,19 @@ public class WineActivity extends Activity
     private class ScreenKeyboard implements View.OnApplyWindowInsetsListener
     {
         private static final long CURSOR_MILLIS = 500;
-        private static final float FIELD_DP = 48;
 
         private boolean text_cursor;
         private boolean wanted;    // while false Android finds no text field, and keys take no way through the keyboard
         private boolean by_touch;
         private boolean visible;
         private long touch_time = -CURSOR_MILLIS;
-        private float touch_y;
+        private int covered;  // the bottom of the screen that is the keyboard's
 
         public void touched( MotionEvent event )
         {
             if (!event.isFromSource( InputDevice.SOURCE_TOUCHSCREEN )) return;
             if (event.getActionMasked() != MotionEvent.ACTION_UP || top_view == null) return;
             touch_time = SystemClock.uptimeMillis();
-            touch_y = event.getY() - top_view.getTranslationY();
             follow_cursor();
         }
 
@@ -562,16 +560,18 @@ public class WineActivity extends Activity
             };
         }
 
-        /* moves the picture up as far as the touched place needs to stay above the keyboard */
+        /* the desktop is fitted to the room the keyboard leaves */
         @Override
         public WindowInsets onApplyWindowInsets( View view, WindowInsets insets )
         {
             boolean was_visible = visible;
             visible = insets.isVisible( WindowInsets.Type.ime() );
-            int height = insets.getInsets( WindowInsets.Type.ime() ).bottom;
-            float field = touch_y + FIELD_DP * getResources().getDisplayMetrics().density;
-            float covered = field - (view.getHeight() - height);
-            view.setTranslationY( visible ? -Math.max( 0, Math.min( covered, height )) : 0 );
+            int height = visible ? insets.getInsets( WindowInsets.Type.ime() ).bottom : 0;
+            if (height != covered)
+            {
+                covered = height;
+                top_view.fit_desktop();
+            }
             if (was_visible && !visible) closed();
             return insets;
         }
@@ -1291,18 +1291,19 @@ public class WineActivity extends Activity
             if (desktop_window == null || desktop_window.window_group == null) return;
             int width = desktop_window.visible_rect.width();
             int height = desktop_window.visible_rect.height();
-            if (width <= 0 || height <= 0 || getWidth() <= 0 || getHeight() <= 0) return;
+            int room = getHeight() - screen_keyboard.covered;
+            if (width <= 0 || height <= 0 || getWidth() <= 0 || room <= 0) return;
 
-            float scale = Math.min( (float)getWidth() / width, (float)getHeight() / height );
+            float scale = Math.min( (float)getWidth() / width, (float)room / height );
             View group = desktop_window.window_group;
             group.setPivotX( 0 );
             group.setPivotY( 0 );
             group.setScaleX( scale );
             group.setScaleY( scale );
             group.setTranslationX( (getWidth() - width * scale) / 2 );
-            group.setTranslationY( (getHeight() - height * scale) / 2 );
+            group.setTranslationY( (room - height * scale) / 2 );
             Log.i( LOGTAG, String.format( Locale.ROOT, "desktop %dx%d fit to %dx%d scale %.4f",
-                                          width, height, getWidth(), getHeight(), scale ));
+                                          width, height, getWidth(), room, scale ));
         }
 
         @Override
