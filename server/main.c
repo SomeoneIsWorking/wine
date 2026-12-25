@@ -23,6 +23,7 @@
 #include <assert.h>
 #include <ctype.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -241,6 +242,36 @@ static void init_limits(void)
 #endif
 }
 
+#if defined(__linux__) && defined(__aarch64__)
+/* A client waits for each of its requests. On a processor with small and big cores the server, which rarely
+ * runs for long, would be left on the small ones. */
+static void leave_small_cores(void)
+{
+    unsigned int cpu, capacity[CPU_SETSIZE], smallest = ~0u, largest = 0;
+    cpu_set_t set;
+
+    if (sched_getaffinity( 0, sizeof(set), &set )) return;
+    for (cpu = 0; cpu < CPU_SETSIZE; cpu++)
+    {
+        char path[64];
+        FILE *file;
+
+        capacity[cpu] = 0;
+        if (!CPU_ISSET( cpu, &set )) continue;
+        snprintf( path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpu_capacity", cpu );
+        if (!(file = fopen( path, "r" ))) return;
+        if (fscanf( file, "%u", &capacity[cpu] ) != 1) capacity[cpu] = 0;
+        fclose( file );
+        if (!capacity[cpu]) return;
+        smallest = min( smallest, capacity[cpu] );
+        largest  = max( largest, capacity[cpu] );
+    }
+    if (smallest == largest) return;
+    for (cpu = 0; cpu < CPU_SETSIZE; cpu++) if (capacity[cpu] == smallest) CPU_CLR( cpu, &set );
+    sched_setaffinity( 0, sizeof(set), &set );
+}
+#endif
+
 int main( int argc, char *argv[] )
 {
     setvbuf( stderr, NULL, _IOLBF, 0 );
@@ -255,6 +286,9 @@ int main( int argc, char *argv[] )
     signal( SIGTERM, sigterm_handler );
     signal( SIGABRT, sigterm_handler );
     init_limits();
+#if defined(__linux__) && defined(__aarch64__)
+    leave_small_cores();
+#endif
 
     sock_init();
     open_master_socket();
