@@ -15,6 +15,7 @@ SOURCES = \
 	filedlg.c \
 	filedlg31.c \
 	filedlgbrowser.c \
+	filerequest.c \
 	finddlg.c \
 	fontdlg.c \
 	itemdlg.c \
