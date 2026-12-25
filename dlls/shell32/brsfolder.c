@@ -26,6 +26,7 @@
 
 #define COBJMACROS
 #include "wine/debug.h"
+#include "wine/filerequest.h"
 #include "pidl.h"
 #include "shell32_main.h"
 #include "commoncontrols.h"
@@ -1150,6 +1151,101 @@ static INT_PTR CALLBACK BrsFolderDlgProc( HWND hWnd, UINT msg, WPARAM wParam,
     return FALSE;
 }
 
+/* What the program's callback gets as the dialog, when the program that started Wine is asked. */
+struct browse_request
+{
+    WCHAR *folder;   /* the one to start in */
+    BOOL   refused;  /* the callback turned OK off */
+};
+
+static void set_request_folder( struct browse_request *request, LPARAM folder, BOOL is_path, BOOL ansi )
+{
+    WCHAR path[MAX_PATH];
+
+    if (!folder) return;
+    if (!is_path)
+    {
+        if (!SHGetPathFromIDListW( (LPCITEMIDLIST)folder, path )) return;
+    }
+    else if (ansi) MultiByteToWideChar( CP_ACP, 0, (char *)folder, -1, path, ARRAY_SIZE(path) );
+    else lstrcpynW( path, (WCHAR *)folder, ARRAY_SIZE(path) );
+    path[ARRAY_SIZE(path) - 1] = 0;
+    free( request->folder );
+    request->folder = wcsdup( path );
+}
+
+static LRESULT CALLBACK browse_request_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    struct browse_request *request = (struct browse_request *)GetWindowLongPtrW( hwnd, GWLP_USERDATA );
+
+    if (request) switch (msg)
+    {
+    case BFFM_SETSELECTIONA:
+    case BFFM_SETSELECTIONW:
+        set_request_folder( request, lparam, wparam, msg == BFFM_SETSELECTIONA );
+        return 0;
+    case BFFM_ENABLEOK:
+        request->refused = !lparam;
+        return 0;
+    }
+    return DefWindowProcW( hwnd, msg, wparam, lparam );
+}
+
+/* Returns FALSE when a dialog has to be shown. */
+static BOOL request_folder( browse_info *info )
+{
+    BROWSEINFOW *bi = info->lpBrowseInfo;
+    struct file_request request = { FILE_REQUEST_FOLDER, FILE_REQUEST_MUST_EXIST };
+    struct file_request_choice choice;
+    struct browse_request browse = { 0 };
+    enum file_request_result result;
+    WCHAR root[MAX_PATH];
+    WNDCLASSW class = { 0 };
+    HWND hwnd;
+
+    if (!__wine_can_ask_for_files()) return FALSE;
+    /* what is not a folder can only be chosen in the dialog */
+    if (bi->ulFlags & (BIF_BROWSEFORCOMPUTER | BIF_BROWSEFORPRINTER | BIF_BROWSEINCLUDEFILES)) return FALSE;
+
+    class.lpfnWndProc = browse_request_proc;
+    class.hInstance = shell32_hInstance;
+    class.lpszClassName = L"__wine_browse_request";
+    RegisterClassW( &class );
+    if (!(hwnd = CreateWindowW( class.lpszClassName, NULL, WS_POPUP, 0, 0, 0, 0, bi->hwndOwner, 0,
+                                shell32_hInstance, NULL ))) return FALSE;
+    SetWindowLongPtrW( hwnd, GWLP_USERDATA, (LONG_PTR)&browse );
+    browsefolder_callback( bi, hwnd, BFFM_INITIALIZED, 0 );
+
+    request.title = bi->lpszTitle;
+    do
+    {
+        request.folder = browse.folder;
+        if (!request.folder && !_ILIsEmpty( info->pidlRoot ) && SHGetPathFromIDListW( info->pidlRoot, root ))
+            request.folder = root;
+        result = __wine_ask_for_files( bi->hwndOwner, &request, &choice );
+        if (result != FILE_REQUEST_CHOSEN) break;
+
+        ILFree( info->pidlRet );
+        info->pidlRet = ILCreateFromPathW( choice.paths );
+        set_request_folder( &browse, (LPARAM)choice.paths, TRUE, FALSE );
+        HeapFree( GetProcessHeap(), 0, choice.paths );
+        /* a callback that does not want the folder turns OK off */
+        browse.refused = FALSE;
+        if (info->pidlRet) browsefolder_callback( bi, hwnd, BFFM_SELCHANGED, (LPARAM)info->pidlRet );
+    } while (!info->pidlRet || browse.refused);
+
+    DestroyWindow( hwnd );
+    free( browse.folder );
+    if (result == FILE_REQUEST_CHOSEN && bi->pszDisplayName)
+        SHGetPathFromIDListW( info->pidlRet, bi->pszDisplayName );
+    if (result == FILE_REQUEST_CANCELLED)
+    {
+        ILFree( info->pidlRet );
+        info->pidlRet = NULL;
+    }
+    return result != FILE_REQUEST_UNANSWERED;
+}
+
 /*************************************************************************
  * SHBrowseForFolderA [SHELL32.@]
  * SHBrowseForFolder  [SHELL32.@]
@@ -1245,8 +1341,9 @@ LPITEMIDLIST WINAPI SHBrowseForFolderW (LPBROWSEINFOW lpbi)
             info.pidlRoot = ILClone(lpbi->pidlRoot);
         }
     }
-    r = DialogBoxParamW( shell32_hInstance, templateName, lpbi->hwndOwner,
-	                 BrsFolderDlgProc, (LPARAM)&info );
+    if (request_folder( &info )) r = info.pidlRet != NULL;
+    else r = DialogBoxParamW( shell32_hInstance, templateName, lpbi->hwndOwner,
+                              BrsFolderDlgProc, (LPARAM)&info );
     if (SUCCEEDED(hr)) 
         OleUninitialize();
     if (!r)
