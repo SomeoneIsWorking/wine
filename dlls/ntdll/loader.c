@@ -4292,8 +4292,17 @@ static void load_arm64ec_module(void)
         NtClose( key );
     }
 
-    if ((status = load_dll( NULL, module, 0, &wm, FALSE )) ||
-        (status = arm64ec_process_init( wm->ldr.DllBase )))
+    status = load_dll( NULL, module, 0, &wm, FALSE );
+    if (status == STATUS_DLL_NOT_FOUND)
+    {
+        /* a prefix made on x86-64 doesn't have it before it is updated */
+        BOOL bootstrap = is_prefix_bootstrap;
+
+        is_prefix_bootstrap = TRUE;
+        status = load_dll( NULL, wcsrchr( module, '\\' ) + 1, 0, &wm, FALSE );
+        is_prefix_bootstrap = bootstrap;
+    }
+    if (status || (status = arm64ec_process_init( wm->ldr.DllBase )))
     {
         ERR( "could not load %s, status %lx\n", debugstr_w(module), status );
         NtTerminateProcess( GetCurrentProcess(), status );
