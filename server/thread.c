@@ -218,6 +218,21 @@ static void apply_thread_priority( struct thread *thread )
 #elif defined(__APPLE__)
 static unsigned int mach_ticks_per_second;
 
+/* Every wait and wakeup of a client goes through this thread, so a time-critical client is only as prompt
+ * as the server. The realtime band would be no better and makes each request about 10% slower. */
+static void raise_server_thread(void)
+{
+    struct thread_extended_policy extended_policy = { .timeshare = 0 };
+    struct thread_precedence_policy precedence_policy = { .importance = 32 };
+    mach_port_t self = mach_thread_self();
+
+    thread_policy_set( self, THREAD_EXTENDED_POLICY, (thread_policy_t)&extended_policy,
+                       THREAD_EXTENDED_POLICY_COUNT );
+    thread_policy_set( self, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&precedence_policy,
+                       THREAD_PRECEDENCE_POLICY_COUNT );
+    mach_port_deallocate( mach_task_self(), self );
+}
+
 void init_threading(void)
 {
     struct mach_timebase_info tb_info;
@@ -230,6 +245,7 @@ void init_threading(void)
         const unsigned int best_guess = 24000000U;
         mach_ticks_per_second = best_guess;
     }
+    raise_server_thread();
 }
 
 static int get_mach_importance( int effective_priority )
