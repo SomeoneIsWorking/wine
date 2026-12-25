@@ -1493,15 +1493,6 @@ NTSTATUS transform_get_output( void *arg )
     else if (t->frame->pts != AV_NOPTS_VALUE)
     {
         params->pts = t->frame->pts;
-
-        /* Some ASF/WMA streams expose decoded audio frame timestamps relative to the
-         * start of the current stream while the source-reader timeline for a later
-         * clip starts at a non-zero packet timestamp. Rebase those frame-relative
-         * timestamps onto the current input packet anchor so audio and video start
-         * on the same timeline for clip transitions. */
-        if (t->is_audio && !t->preserve_audio_timestamps && t->avctx->codec_id != AV_CODEC_ID_WMAPRO
-                && t->last_input_pts > 0 && params->pts >= 0 && params->pts < t->last_input_pts)
-            params->pts += t->last_input_pts;
     }
     else if (t->is_audio && t->last_input_pts != INT64_MIN)
     {
