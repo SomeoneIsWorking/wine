@@ -129,6 +129,8 @@ void macdrv_send_mouse_input(HWND hwnd, UINT flags, int x, int y,
     INPUT input;
 
     if (flags & MOUSEEVENTF_ABSOLUTE || x || y) flags |= MOUSEEVENTF_MOVE;
+    /* win32u holds plain motion until told otherwise, and nothing follows this event to say so */
+    if (flags & MOUSEEVENTF_MOVE) flags |= MOUSEEVENTF_MOVE_NOCOALESCE;
 
     input.type              = INPUT_MOUSE;
     input.mi.dx             = x;
