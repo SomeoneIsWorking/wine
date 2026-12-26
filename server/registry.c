@@ -2136,6 +2136,7 @@ DECL_HANDLER(create_key)
     if (!is_wow64_process( current->process )) access = (access & ~KEY_WOW64_32KEY) | KEY_WOW64_64KEY;
     if (!(access & KEY_WOW64_64KEY)) params.attr |= OBJ_KEY_WOW64;
     if (req->options & REG_OPTION_CREATE_LINK) params.attr = (params.attr & ~OBJ_OPENIF) | OBJ_OPENLINK;
+    if (req->options & REG_OPTION_OPEN_LINK) params.attr |= OBJ_OPENLINK;
 
     if (params.objattr->rootdir)
     {
