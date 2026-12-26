@@ -2090,11 +2090,75 @@ static void commit_arm64ec_map( struct file_view *view )
 
 
 /***********************************************************************
+ *           is_write_trapped
+ *
+ * Check if VPROT_WRITEWATCH in a host page comes from VmWineWriteTrapInformation. virtual_mutex must be held.
+ */
+static BOOL is_write_trapped( const void *page )
+{
+    struct file_view *view;
+
+    if (!write_traps_used || enable_write_exceptions) return FALSE;
+    return (view = find_view( page, 0 )) && !(view->protect & VPROT_WRITEWATCH);
+}
+
+
+/***********************************************************************
+ *           notify_trapped_write
+ *
+ * Tell the emulator that trapped memory is written without going through it, the way another process's write is told:
+ * an entry on the process's own work list, and the thread's doorbell so that it looks there before running more code.
+ * Can be called from a signal handler.
+ */
+static void notify_trapped_write( void *base, size_t size )
+{
+    CHPE_V2_CPU_AREA_INFO *cpu_area = NtCurrentTeb()->ChpeV2CpuAreaInfo;
+    CROSS_PROCESS_WORK_LIST *list = NULL;
+    CROSS_PROCESS_WORK_ENTRY *entry = NULL;
+    CROSS_PROCESS_WORK_HDR prev, new;
+
+    if (is_wow64()) list = (void *)(ULONG_PTR)((WOW64INFO *)(wow_peb + 1))->CrossProcessWorkList;
+    else if (peb->ChpeV2ProcessInfo) list = peb->ChpeV2ProcessInfo->CrossProcessWorkList;
+    if (!list) return;
+
+    do
+    {
+        prev.hdr = list->free_list.hdr;
+        entry = prev.first ? CROSS_PROCESS_LIST_ENTRY( &list->free_list, prev.first ) : NULL;
+        if (!entry) break;
+        new.first = entry->next;
+        new.counter = prev.counter + 1;
+    } while (InterlockedCompareExchange64( &list->free_list.hdr, new.hdr, prev.hdr ) != prev.hdr);
+
+    if (entry)
+    {
+        entry->id = CrossProcessMemoryWrite;
+        entry->addr = (ULONG_PTR)base;
+        entry->size = size;
+    }
+    do
+    {
+        prev.hdr = list->work_list.hdr;
+        new.first = prev.first | CROSS_PROCESS_LIST_FLUSH;  /* no entry left, have it drop everything */
+        if (entry)
+        {
+            entry->next = prev.first & ~CROSS_PROCESS_LIST_FLUSH;
+            new.first = ((char *)entry - (char *)&list->work_list) | (prev.first & CROSS_PROCESS_LIST_FLUSH);
+        }
+        new.counter = prev.counter + 1;
+    } while (InterlockedCompareExchange64( &list->work_list.hdr, new.hdr, prev.hdr ) != prev.hdr);
+
+    if (cpu_area && cpu_area->SuspendDoorbell) *cpu_area->SuspendDoorbell = -1;
+}
+
+
+/***********************************************************************
  *           update_write_watches
  */
 static void update_write_watches( void *base, size_t size, size_t accessed_size )
 {
     TRACE( "updating watch %p-%p-%p\n", base, (char *)base + accessed_size, (char *)base + size );
+    if (is_write_trapped( base )) notify_trapped_write( base, size );
     /* clear write watch flag on accessed pages */
     set_page_vprot_bits( base, accessed_size, 0, VPROT_WRITEWATCH );
     /* restore page protections on the entire range */
@@ -4966,20 +5030,6 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct 
 
 
 /***********************************************************************
- *           is_write_trapped
- *
- * Check if VPROT_WRITEWATCH in a host page comes from VmWineWriteTrapInformation. virtual_mutex must be held.
- */
-static BOOL is_write_trapped( const void *page )
-{
-    struct file_view *view;
-
-    if (!write_traps_used || enable_write_exceptions) return FALSE;
-    return (view = find_view( page, 0 )) && !(view->protect & VPROT_WRITEWATCH);
-}
-
-
-/***********************************************************************
  *           virtual_handle_fault
  */
 NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, void *stack )
@@ -5038,9 +5088,13 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
     {
         if ((vprot & VPROT_WRITEWATCH) && is_write_trapped( page ))
         {
-            /* a system call can't go through the emulator, let it write */
-            if (is_inside_syscall( data, (ULONG_PTR)stack ) &&
-                !mprotect_range( page, host_page_size, 0, VPROT_WRITEWATCH )) ret = STATUS_SUCCESS;
+            /* a system call can't go through the emulator: lift the trap, and have the emulator told before it goes on */
+            if (is_inside_syscall( data, (ULONG_PTR)stack ))
+            {
+                set_page_vprot_bits( page, host_page_size, 0, VPROT_WRITEWATCH );
+                if (!mprotect_range( page, host_page_size, 0, 0 )) ret = STATUS_SUCCESS;
+                notify_trapped_write( page, host_page_size );
+            }
             goto done;
         }
         if (vprot & VPROT_WRITEWATCH)
@@ -5116,7 +5170,11 @@ static BOOL make_exception_frame_writable( char *base, size_t size )
         }
         if (vprot & VPROT_EXECMODE) set_page_vprot_bits( addr, host_page_size, 0, VPROT_EXECMODE );
 #endif
-        if (vprot & VPROT_WRITEWATCH) set_page_vprot_bits( addr, host_page_size, 0, VPROT_WRITEWATCH );
+        if (vprot & VPROT_WRITEWATCH)
+        {
+            if (is_write_trapped( addr )) notify_trapped_write( addr, host_page_size );
+            set_page_vprot_bits( addr, host_page_size, 0, VPROT_WRITEWATCH );
+        }
         if (mprotect_range( addr, host_page_size, 0, 0 )) return FALSE;
         if (!(get_unix_prot( get_host_page_vprot( addr )) & PROT_WRITE)) return FALSE;
     }
