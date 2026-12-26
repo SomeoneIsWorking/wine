@@ -297,6 +297,7 @@ extern void macdrv_key_event(HWND hwnd, const macdrv_event *event);
 extern void macdrv_hotkey_press(const macdrv_event *event);
 extern HKL macdrv_get_hkl_from_source(TISInputSourceRef input_source);
 
+extern void macdrv_embed_check_displays(void);
 extern void macdrv_displays_changed(const macdrv_event *event);
 
 extern void macdrv_UpdateClipboard(void);

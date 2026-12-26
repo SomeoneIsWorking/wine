@@ -806,6 +806,30 @@ static UINT embed_update_display_devices(const struct gdi_device_manager *device
     return STATUS_SUCCESS;
 }
 
+/* The session's first process stores the displays for every process after it. When openSU started the
+ * session ahead of the game, that process had no openSU screen and stored the Mac's display. */
+void macdrv_embed_check_displays(void)
+{
+    DEVMODEW mode = { .dmSize = sizeof(mode) };
+    DWORD i, max_w = 0, max_h = 0;
+    int width, height;
+    static LONG checked;
+
+    if (!macdrv_embed_active() || InterlockedExchange(&checked, TRUE)) return;
+    if (!macdrv_embed_get_screen(&width, &height)) return;
+
+    /* openSU's display offers no mode larger than its screen; the current mode may be a smaller one */
+    for (i = 0; NtUserEnumDisplaySettings(NULL, i, &mode, 0); i++)
+    {
+        max_w = max(max_w, mode.dmPelsWidth);
+        max_h = max(max_h, mode.dmPelsHeight);
+    }
+    if (max_w == width && max_h == height) return;
+
+    TRACE("stored displays go up to %ux%u, openSU's screen is %dx%d\n", max_w, max_h, width, height);
+    NtUserCallNoParam(NtUserCallNoParam_DisplayModeChanged);
+}
+
 LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWND hwnd, DWORD flags, LPVOID lpvoid)
 {
     LONG ret = DISP_CHANGE_SUCCESSFUL;

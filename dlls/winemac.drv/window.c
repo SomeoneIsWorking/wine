@@ -1284,6 +1284,7 @@ void macdrv_SetDesktopWindow(HWND hwnd)
         }
         SERVER_END_REQ;
     }
+    else macdrv_embed_check_displays();
 
     pthread_once(&app_icon_once, set_app_icon);
 }
