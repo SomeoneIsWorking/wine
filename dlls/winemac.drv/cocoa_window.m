@@ -46,11 +46,8 @@ static char embed_layer_key;
 @interface WineWindow (Embed)
     - (void) embedReport:(BOOL)raised;
     - (void) embedGone;
-@end
-
-@interface WineWindow (EmbedTest)
-    - (void) embedTestApply;
-    - (void) embedTestMetalView:(NSView*)view;
+    - (void) embedMetalView:(WineMetalView*)view;
+    - (void) embedPlaceMetal;
 @end
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
@@ -296,6 +293,7 @@ static inline BOOL stage_manager_enabled(void)
     - (void) wine_setBackingSize:(const int*)newBackingSize;
 
     - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device;
+    - (WineMetalView*) onlyMetalView;
     - (void) addCALayerHostViewWithContextId:(CAContextID)contextId;
     - (void) removeCALayerHostView:(CAContextID)contextId;
 
@@ -594,7 +592,7 @@ static inline BOOL stage_manager_enabled(void)
         _metalView = view;
 
         [(WineWindow*)self.window windowDidDrawContent];
-        [(WineWindow*)self.window embedTestMetalView:view];
+        [(WineWindow*)self.window embedMetalView:view];
 
         return _metalView;
     }
@@ -617,6 +615,7 @@ static inline BOOL stage_manager_enabled(void)
         [_caLayerHosts setObject:host forKey:@(contextId)];
 
         [(WineWindow*)self.window windowDidDrawContent];
+        [self embedChanged];
     }
 
     - (void) removeCALayerHostView:(CAContextID)contextId
@@ -624,6 +623,33 @@ static inline BOOL stage_manager_enabled(void)
         NSNumber* key = @(contextId);
         [[_caLayerHosts objectForKey:key] removeFromSuperlayer];
         [_caLayerHosts removeObjectForKey:key];
+        [self embedChanged];
+    }
+
+    /* The Metal view that covers this one, here or in a client view, with nothing beside it; else nil. */
+    - (WineMetalView*) onlyMetalView
+    {
+        NSView* only = nil;
+
+        if ([_caLayerHosts count]) return nil;
+        for (NSView* view in self.subviews)
+        {
+            if (view.hidden) continue;
+            if (only) return nil;
+            only = view;
+        }
+        if (!only || !NSContainsRect(only.frame, self.bounds)) return nil;
+        if (only == _metalView) return _metalView;
+        return [only isKindOfClass:[WineContentView class]] ? [(WineContentView*)only onlyMetalView] : nil;
+    }
+
+    /* Embedded: what the window shows may have changed, and with it the context that shows it. */
+    - (void) embedChanged
+    {
+        WineWindow* window = (WineWindow*)[self window];
+
+        if (!macdrv_embed_active() || !window) return;
+        dispatch_async(dispatch_get_main_queue(), ^{ [window embedReport:NO]; });
     }
 
     - (void) setLayerRetinaProperties:(BOOL)mode
@@ -678,6 +704,7 @@ static inline BOOL stage_manager_enabled(void)
         TRACE("win %p/%p\n", ((WineWindow*)self.window).hwnd, [self window]);
 
         [super viewDidHide];
+        [self embedChanged];
         [self invalidateHasGLDescendant];
     }
 
@@ -686,6 +713,7 @@ static inline BOOL stage_manager_enabled(void)
         TRACE("win %p/%p\n", ((WineWindow*)self.window).hwnd, [self window]);
 
         [super viewDidUnhide];
+        [self embedChanged];
         [self updateGLContexts:YES];
         [self invalidateHasGLDescendant];
     }
@@ -716,6 +744,7 @@ static inline BOOL stage_manager_enabled(void)
                 [self invalidateHasGLDescendant];
         }
         [super didAddSubview:subview];
+        [self embedChanged];
     }
 
     - (void) willRemoveSubview:(NSView*)subview
@@ -731,6 +760,7 @@ static inline BOOL stage_manager_enabled(void)
         if (subview == _metalView)
             _metalView = nil;
         [super willRemoveSubview:subview];
+        [self embedChanged];
     }
 
     - (void) setLayer:(CALayer*)newLayer
@@ -874,7 +904,18 @@ static inline BOOL stage_manager_enabled(void)
     - (void) setRetinaMode:(BOOL)mode
     {
         self.layer.contentsScale = mode ? 2.0 : 1.0;
+        ((CAMetalLayer*)objc_getAssociatedObject(self, &embed_layer_key)).contentsScale = self.layer.contentsScale;
         [super setRetinaMode:mode];
+    }
+
+    - (void) setFrameSize:(NSSize)size
+    {
+        CAMetalLayer *layer = objc_getAssociatedObject(self, &embed_layer_key);
+
+        [super setFrameSize:size];
+        if (!layer) return;
+        if (layer.superlayer == self.layer) layer.bounds = self.layer.bounds;
+        else [(WineWindow*)self.window embedPlaceMetal];
     }
 
     - (CALayer*) makeBackingLayer
@@ -1827,7 +1868,6 @@ static inline BOOL stage_manager_enabled(void)
             if (![self isExcludedFromWindowsMenu])
                 [NSApp addWindowsItem:self title:[self title] filename:NO];
 
-            [self embedTestApply];
             [self embedReport:!prev && !next];
             /* held on the plain desktop: shown, but behind the user's windows */
             if (macdrv_hold_background() && !macdrv_embed_active())
@@ -4203,9 +4243,6 @@ void macdrv_clear_ime_text(void)
 
 
 /* Embedding experiments for openSU (docs/plans/mac-wine-embed.md in openSU). Off unless set:
- *   WINEMAC_EMBED_TEST=A  window stays ordered in, transparent, at the back; its own layer
- *                         context id is printed for a CALayerHost
- *   WINEMAC_EMBED_TEST=B  the content view's layer moves into a new CAContext; window ordered out
  *   WINEMAC_EMBED_TEST=hello-only  with OPENSU_EMBED_SOCKET: say hello, then behave as if not
  *                         embedded (for openSU's fallback)
  *   WINEMAC_EMBED_STATS=1 every second, Metal drawables presented, shown, and present-to-glass
@@ -4218,73 +4255,6 @@ static const char *embed_test_mode(void)
     dispatch_once(&once, ^{ mode = getenv("WINEMAC_EMBED_TEST"); });
     return mode;
 }
-
-static char embed_context_key;
-
-@implementation WineWindow (EmbedTest)
-
-    - (void) embedTestApply
-    {
-        const char *mode = embed_test_mode();
-        CAContext *context;
-
-        if (!mode) return;
-        if (!strcmp(mode, "A"))
-        {
-            [self setAlphaValue:0];
-            [self orderBack:nil];
-            context = [self performSelector:@selector(_windowLayerContext)];
-        }
-        else if (!strcmp(mode, "B"))
-        {
-            if (!(context = objc_getAssociatedObject(self, &embed_context_key)))
-            {
-                CALayer *layer = [[self contentView] layer];
-                [layer retain];
-                [layer removeFromSuperlayer];
-                context = [CAContext remoteContextWithOptions:@{}];
-                context.layer = layer;
-                [layer release];
-                objc_setAssociatedObject(self, &embed_context_key, context, OBJC_ASSOCIATION_RETAIN);
-            }
-            [self orderOut:nil];
-        }
-        else if (!strcmp(mode, "BM"))
-        {
-            /* the Metal layer moves when the Metal view is made (embedTestMetalLayer:) */
-            if (objc_getAssociatedObject(self, &embed_context_key)) [self orderOut:nil];
-            return;
-        }
-        else return;
-        fprintf(stderr, "wine-embed: mode %s hwnd %p context %u size %.0fx%.0f\n", mode, self.hwnd,
-                context ? context.contextId : 0, self.frame.size.width, self.frame.size.height);
-    }
-
-    /* WINEMAC_EMBED_TEST=BM: (B) for a Metal view (DXMT, MoltenVK): the view gets a second
-       CAMetalLayer that lives only in a new CAContext, macdrv_view_get_metal_layer hands that one
-       to the renderer, and the window is ordered out. */
-    - (void) embedTestMetalView:(NSView*)view
-    {
-        const char *mode = embed_test_mode();
-        CAMetalLayer *layer, *backing = (CAMetalLayer*)view.layer;
-        CAContext *context;
-
-        if (!mode || strcmp(mode, "BM")) return;
-        layer = [CAMetalLayer layer];
-        layer.device = backing.device;
-        layer.framebufferOnly = backing.framebufferOnly;
-        layer.contentsScale = backing.contentsScale;
-        layer.frame = backing.bounds;
-        context = [CAContext remoteContextWithOptions:@{}];
-        context.layer = layer;
-        objc_setAssociatedObject(view, &embed_layer_key, layer, OBJC_ASSOCIATION_RETAIN);
-        objc_setAssociatedObject(self, &embed_context_key, context, OBJC_ASSOCIATION_RETAIN);
-        [self orderOut:nil];
-        fprintf(stderr, "wine-embed: mode BM hwnd %p context %u layer %.0fx%.0f\n", self.hwnd,
-                context.contextId, layer.bounds.size.width, layer.bounds.size.height);
-    }
-
-@end
 
 static double embed_lag[4096];
 static int embed_presented, embed_shown, embed_nlag;
@@ -4369,7 +4339,8 @@ __attribute__((constructor)) static void embed_stats_init(void)
  *
  * With OPENSU_EMBED_SOCKET set, this process connects to openSU's Unix socket at its first window.
  * Each shown top-level window stays ordered in but transparent, at the back and ignoring the
- * mouse, and its own layer context id goes to openSU, which shows it with a CALayerHost. openSU
+ * mouse. A window drawn by Metal alone has its CAMetalLayer in a layer context of its own, any
+ * other uses the window's context, and openSU shows the context by its id in a CALayerHost. openSU
  * sends the screen size Wine reports, focus, keys and mouse; the window frames, cursor state and
  * windows going away come back. Messages are JSON objects, one per line.
  */
@@ -4845,7 +4816,90 @@ static void embed_dump_layers(CALayer *layer, int depth)
     for (CALayer *sub in layer.sublayers) embed_dump_layers(sub, depth + 1);
 }
 
+static char embed_context_key;
+
+/* the view in `view` whose renderer draws to `layer`, or nil */
+static NSView *embed_view_of_layer(NSView *view, CALayer *layer)
+{
+    if (objc_getAssociatedObject(view, &embed_layer_key) == layer) return view;
+    for (NSView *sub in view.subviews)
+    {
+        NSView *found = embed_view_of_layer(sub, layer);
+        if (found) return found;
+    }
+    return nil;
+}
+
 @implementation WineWindow (Embed)
+
+    /* The renderer draws to a layer of its own, which embedPlaceMetal puts where openSU shows it. */
+    - (void) embedMetalView:(WineMetalView*)view
+    {
+        CAMetalLayer *layer, *backing = (CAMetalLayer*)view.layer;
+
+        if (!macdrv_embed_active()) return;
+        layer = [CAMetalLayer layer];
+        layer.device = backing.device;
+        layer.framebufferOnly = backing.framebufferOnly;
+        layer.magnificationFilter = backing.magnificationFilter;
+        layer.backgroundColor = backing.backgroundColor;
+        layer.contentsScale = backing.contentsScale;
+        layer.anchorPoint = CGPointZero;
+        layer.bounds = backing.bounds;
+        [backing addSublayer:layer];
+        objc_setAssociatedObject(view, &embed_layer_key, layer, OBJC_ASSOCIATION_RETAIN);
+        [self embedReport:NO];
+    }
+
+    /* The Metal layer goes in a context of its own when it is all the window shows, else back in its
+       view. Metal reports no frame of the hidden window as shown, and does report the context's. */
+    - (void) embedPlaceMetal
+    {
+        WineContentView *content = (WineContentView*)self.contentView;
+        WineMetalView *view = [content isKindOfClass:[WineContentView class]] ? [content onlyMetalView] : nil;
+        CAMetalLayer *layer = view ? objc_getAssociatedObject(view, &embed_layer_key) : nil;
+        CAContext *context = objc_getAssociatedObject(self, &embed_context_key);
+        NSRect frame;
+
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (!layer)
+        {
+            for (CALayer *back in [[context.layer.sublayers copy] autorelease])
+            {
+                NSView *home = embed_view_of_layer(content, back);
+
+                [back removeFromSuperlayer];
+                if (!home) continue;
+                [home.layer addSublayer:back];
+                back.position = CGPointZero;
+                back.bounds = home.layer.bounds;
+            }
+            objc_setAssociatedObject(self, &embed_context_key, nil, OBJC_ASSOCIATION_RETAIN);
+        }
+        else
+        {
+            CALayer *root = context.layer;
+
+            if (!context)
+            {
+                root = [CALayer layer];
+                root.anchorPoint = CGPointZero;
+                root.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+                context = [CAContext remoteContextWithOptions:@{}];
+                context.layer = root;
+                objc_setAssociatedObject(self, &embed_context_key, context, OBJC_ASSOCIATION_RETAIN);
+            }
+            root.bounds = CGRectMake(0, 0, NSWidth(content.bounds), NSHeight(content.bounds));
+            if (layer.superlayer != root) root.sublayers = @[ layer ];
+            /* the content view is flipped, the context's root is not */
+            frame = [content convertRect:view.bounds fromView:view];
+            layer.bounds = CGRectMake(0, 0, NSWidth(frame), NSHeight(frame));
+            layer.position = CGPointMake(NSMinX(frame), NSHeight(content.bounds) - NSMaxY(frame));
+            layer.contentsScale = view.layer.contentsScale;
+        }
+        [CATransaction commit];
+    }
 
     /* after the window is ordered in or its frame or title changes */
     - (void) embedReport:(BOOL)raised
@@ -4866,7 +4920,9 @@ static void embed_dump_layers(CALayer *layer, int depth)
             [self orderBack:nil];
         }
 
-        context = [self performSelector:@selector(_windowLayerContext)];
+        [self embedPlaceMetal];
+        if (!(context = objc_getAssociatedObject(self, &embed_context_key)))
+            context = [self performSelector:@selector(_windowLayerContext)];
         content = embed_wine_content_rect(self);
         if (!(self.styleMask & NSWindowStyleMaskTitled))
             kind = (self.parentWindow || self.latentParentWindow) ? @"popup" : @"normal";
