@@ -1706,6 +1706,7 @@ NTSTATUS WINAPI wow64_NtUserCallHwndParam( UINT *args )
         }
 
     case NtUserCallHwndParam_GetClientRect:
+    case NtUserCallHwndParam_GetPresentRect:
         {
             struct
             {
@@ -1761,6 +1762,8 @@ NTSTATUS WINAPI wow64_NtUserCallHwndParam( UINT *args )
     case NtUserCallHwndParam_GetWindowThread:
     case NtUserCallHwndParam_ScreenToClient:
     case NtUserCallHwndParam_SetDialogInfo:
+    case NtUserCallHwndParam_SetPrivateData:
+    case NtUserCallHwndParam_SetRawWindowPos:
         return NtUserCallHwndParam( hwnd, (UINT_PTR)UlongToPtr( param ), code );
 
     default:
@@ -1854,6 +1857,7 @@ NTSTATUS WINAPI wow64_NtUserCallTwoParam( UINT *args )
         return NtUserCallTwoParam( (ULONG_PTR)UlongToPtr( arg1 ), arg2, code );
 
     case NtUserCallTwoParam_GetMonitorInfo:
+    case NtUserCallTwoParam_SetIconParam:
     case NtUserCallTwoParam_SetIMECompositionRect:
         return NtUserCallTwoParam( arg1, (ULONG_PTR)UlongToPtr( arg2 ), code );
 
@@ -3637,7 +3641,7 @@ static LRESULT message_call_32to64( HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
             winpos_64to32( &winpos, UlongToPtr( params32->lppos ));
             return ret;
         }
-        return NtUserMessageCall( hwnd, msg, wparam, lparam, result_info, type, ansi );
+        return NtUserMessageCall( hwnd, msg, wparam, (LPARAM)UlongToPtr( lparam ), result_info, type, ansi );
 
     case WM_COMPAREITEM:
         {
