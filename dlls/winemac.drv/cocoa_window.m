@@ -34,6 +34,7 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <stdatomic.h>
 
 #import "cocoa_window.h"
 
@@ -252,6 +253,23 @@ static inline BOOL stage_manager_enabled(void)
 @end
 
 
+@class WineMetalView;
+
+/* A renderer presents to its layer without a word to Wine, so the layer brings its view back when
+   the window was painted over since the last frame. */
+@interface WineMetalLayer : CAMetalLayer
+{
+    WineMetalView *_wineView;  /* main thread only, cleared as the view goes */
+    atomic_bool _paintedOver;
+}
+
+@property (assign, nonatomic) WineMetalView *wineView;
+
+    - (void) paintedOver;
+
+@end
+
+
 @interface WineMetalView : WineBaseView
 {
     id<MTLDevice> _device;
@@ -284,6 +302,7 @@ static inline BOOL stage_manager_enabled(void)
 }
 
 @property (readonly, nonatomic) BOOL everHadGLContext;
+@property (readonly, nonatomic) BOOL drawsMetal;
 
     - (void) addGLContext:(WineOpenGLContext*)context;
     - (void) removeGLContext:(WineOpenGLContext*)context;
@@ -294,6 +313,7 @@ static inline BOOL stage_manager_enabled(void)
 
     - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device;
     - (WineMetalView*) onlyMetalView;
+    - (void) paintedOver;
     - (void) addCALayerHostViewWithContextId:(CAContextID)contextId;
     - (void) removeCALayerHostView:(CAContextID)contextId;
 
@@ -626,6 +646,20 @@ static inline BOOL stage_manager_enabled(void)
         [self embedChanged];
     }
 
+    - (BOOL) drawsMetal
+    {
+        return _metalView != nil;
+    }
+
+    /* The window's own content was painted, and shows until the renderer's next frame. */
+    - (void) paintedOver
+    {
+        WineMetalLayer* layer = objc_getAssociatedObject(_metalView, &embed_layer_key);
+
+        [self setHidden:YES];
+        [layer ? layer : (WineMetalLayer*)_metalView.layer paintedOver];
+    }
+
     /* The Metal view that covers this one, here or in a client view, with nothing beside it; else nil. */
     - (WineMetalView*) onlyMetalView
     {
@@ -881,6 +915,25 @@ static inline BOOL stage_manager_enabled(void)
 @end
 
 
+@implementation WineMetalLayer
+
+    @synthesize wineView = _wineView;
+
+    - (void) paintedOver
+    {
+        atomic_store(&_paintedOver, true);
+    }
+
+    - (id<CAMetalDrawable>) nextDrawable
+    {
+        if (atomic_load(&_paintedOver) && atomic_exchange(&_paintedOver, false))
+            dispatch_async(dispatch_get_main_queue(), ^{ [self.wineView.superview setHidden:NO]; });
+        return [super nextDrawable];
+    }
+
+@end
+
+
 @implementation WineMetalView
 
     - (id) initWithFrame:(NSRect)frame device:(id<MTLDevice>)device
@@ -897,6 +950,8 @@ static inline BOOL stage_manager_enabled(void)
 
     - (void) dealloc
     {
+        ((WineMetalLayer*)self.layer).wineView = nil;
+        ((WineMetalLayer*)objc_getAssociatedObject(self, &embed_layer_key)).wineView = nil;
         [_device release];
         [super dealloc];
     }
@@ -920,7 +975,8 @@ static inline BOOL stage_manager_enabled(void)
 
     - (CALayer*) makeBackingLayer
     {
-        CAMetalLayer *layer = [CAMetalLayer layer];
+        WineMetalLayer *layer = [WineMetalLayer layer];
+        layer.wineView = self;
         layer.device = _device;
         layer.framebufferOnly = YES;
         layer.magnificationFilter = kCAFilterNearest;
@@ -3847,6 +3903,26 @@ void macdrv_set_view_hidden(WineContentView *view, bool hidden)
 }
 
 /***********************************************************************
+ *              macdrv_view_painted_over
+ *
+ * The window's own content was painted: hide the view that covers it. Returns whether the view
+ * draws with Metal, and so comes back by itself with its next frame.
+ */
+bool macdrv_view_painted_over(WineContentView *view)
+{
+@autoreleasepool
+{
+    bool metal = view.drawsMetal;
+
+    OnMainThreadAsync(^{
+        [view paintedOver];
+        [(WineWindow*)view.window updateForGLSubviews];
+    });
+    return metal;
+}
+}
+
+/***********************************************************************
  *              macdrv_add_view_opengl_context
  *
  * Add an OpenGL context to the list being tracked for each view.
@@ -4835,10 +4911,12 @@ static NSView *embed_view_of_layer(NSView *view, CALayer *layer)
     /* The renderer draws to a layer of its own, which embedPlaceMetal puts where openSU shows it. */
     - (void) embedMetalView:(WineMetalView*)view
     {
-        CAMetalLayer *layer, *backing = (CAMetalLayer*)view.layer;
+        WineMetalLayer *layer;
+        CAMetalLayer *backing = (CAMetalLayer*)view.layer;
 
         if (!macdrv_embed_active()) return;
-        layer = [CAMetalLayer layer];
+        layer = [WineMetalLayer layer];
+        layer.wineView = view;
         layer.device = backing.device;
         layer.framebufferOnly = backing.framebufferOnly;
         layer.magnificationFilter = backing.magnificationFilter;

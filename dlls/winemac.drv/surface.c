@@ -180,8 +180,8 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
     {
         if (data->client_view)
         {
-            macdrv_set_view_hidden(data->client_view, TRUE);
-            data->client_view = NULL;
+            /* a Metal view comes back with its next frame, so it stays the window's client view */
+            if (!macdrv_view_painted_over(data->client_view)) data->client_view = NULL;
         }
         release_win_data(data);
     }
