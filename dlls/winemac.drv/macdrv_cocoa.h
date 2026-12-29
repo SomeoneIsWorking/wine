@@ -207,6 +207,8 @@ extern int macdrv_clip_cursor(CGRect rect);
 
 /* drawing inside openSU's window (cocoa_window.m) */
 extern int macdrv_embed_active(void);
+extern void macdrv_embed_present_opengl(WineOpenGLContext *context, WineContentView *view, int width, int height);
+extern void macdrv_view_embed_gl_frame(WineContentView *view, IOSurfaceRef surface);
 extern int macdrv_hold_background(void);
 extern int macdrv_embed_get_screen(int *width, int *height);
 extern int macdrv_embed_get_cursor(CGPoint *pos);

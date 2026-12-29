@@ -19,6 +19,7 @@
  */
 
 #import <AppKit/AppKit.h>
+#import <IOSurface/IOSurface.h>
 
 
 @interface WineOpenGLContext : NSOpenGLContext
@@ -28,6 +29,11 @@
     BOOL needsReattach;
 
     GLint backing_size[2];
+@public
+    /* embedded: the frames openSU shows, see macdrv_embed_present_opengl */
+    IOSurfaceRef embed_surface[2];
+    GLuint embed_texture[2], embed_fbo[2];
+    int embed_width, embed_height, embed_index;
 }
 
 @property BOOL needsUpdate;

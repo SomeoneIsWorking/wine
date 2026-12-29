@@ -19,6 +19,7 @@
  */
 
 #import "config.h"
+
 #import "macdrv.h"
 
 #import "cocoa_opengl.h"
@@ -45,6 +46,8 @@
 
     - (void) dealloc
     {
+        for (int i = 0; i < 2; i++)
+            if (embed_surface[i]) CFRelease(embed_surface[i]);
         [[self view] release];
         [latentView release];
         [super dealloc];

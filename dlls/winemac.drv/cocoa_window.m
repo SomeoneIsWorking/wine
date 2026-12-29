@@ -43,6 +43,7 @@
 #import "cocoa_opengl.h"
 
 static char embed_layer_key;
+static char embed_gl_layer_key;
 
 @interface WineWindow (Embed)
     - (void) embedReport:(BOOL)raised;
@@ -3977,6 +3978,39 @@ WineMetalView *macdrv_view_create_metal_view(WineContentView *view, id<MTLDevice
     });
 
     return metalView;
+}
+
+/***********************************************************************
+ *              macdrv_view_embed_gl_frame
+ *
+ * Any thread. Shows a GL view's newest frame in a layer over the view (macdrv_embed_present_opengl).
+ */
+void macdrv_view_embed_gl_frame(WineContentView *view, IOSurfaceRef surface)
+{
+    CFRetain(surface);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CALayer *layer = objc_getAssociatedObject(view, &embed_gl_layer_key);
+
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (!layer && view.layer)
+        {
+            layer = [CALayer layer];
+            layer.contentsGravity = kCAGravityResize;
+            layer.opaque = YES;
+            layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+            layer.zPosition = 1;
+            /* GL's rows run bottom up, a layer's top down */
+            layer.transform = CATransform3DMakeScale(1, -1, 1);
+            [view.layer addSublayer:layer];
+            objc_setAssociatedObject(view, &embed_gl_layer_key, layer, OBJC_ASSOCIATION_RETAIN);
+        }
+        layer.bounds = view.layer.bounds;
+        layer.position = CGPointMake(CGRectGetMidX(view.layer.bounds), CGRectGetMidY(view.layer.bounds));
+        layer.contents = (id)surface;
+        [CATransaction commit];
+        CFRelease(surface);
+    });
 }
 
 CAMetalLayer *macdrv_view_get_metal_layer(WineMetalView *view)

@@ -2252,6 +2252,13 @@ static BOOL macdrv_surface_swap(struct opengl_drawable *base)
     if (context)
     {
         macdrv_context_select_drawable(context, base);
+        if (base->client && macdrv_embed_active())
+        {
+            struct macdrv_client_surface *surface = impl_from_client_surface(base->client);
+            RECT rect = surface->client.raw ? surface->client.monitor_rect : surface->client.virtual_rect;
+            macdrv_embed_present_opengl(context->context, surface->cocoa_view, rect.right - rect.left,
+                                        rect.bottom - rect.top);
+        }
         macdrv_flush_opengl_context(context->context);
     }
     client_surface_present(base->client);

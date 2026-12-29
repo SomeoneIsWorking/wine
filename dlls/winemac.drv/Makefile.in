@@ -28,6 +28,7 @@ SOURCES = \
 	cocoa_gcmouse.m \
 	cocoa_main.m \
 	cocoa_opengl.m \
+	cocoa_opengl_embed.m \
 	cocoa_status_item.m \
 	cocoa_window.m \
 	display.c \
