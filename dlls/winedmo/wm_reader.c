@@ -1027,18 +1027,22 @@ static void wm_flush_stream_queue(struct wm_stream *stream)
     LeaveCriticalSection(&stream->read_cs);
 }
 
+/* Called with queue_cs held. Large decoded video frames can exhaust 32-bit address space if the
+ * demux thread decodes far ahead of async reader consumers. Keep enough video queued for smooth
+ * playback without letting full-frame buffers grow unbounded. */
+static BOOL wm_stream_video_queue_full(const struct wm_stream *stream)
+{
+    return IsEqualGUID(&stream->major_type, &MFMediaType_Video) && stream->queued_packets >= 256;
+}
+
 static BOOL wm_stream_wait_queue_space(struct wm_reader *reader, struct wm_stream *stream)
 {
     if (!IsEqualGUID(&stream->major_type, &MFMediaType_Video))
         return TRUE;
 
-    /* Large decoded video frames can exhaust 32-bit address space if the demux
-     * thread decodes far ahead of async reader consumers. Keep enough video
-     * queued for smooth playback without letting full-frame buffers grow
-     * unbounded. */
     EnterCriticalSection(&stream->queue_cs);
     while (!reader->demux_shutdown && !stream->queue_flushing
-            && stream->selection != WMT_OFF && stream->queued_packets >= 256)
+            && stream->selection != WMT_OFF && wm_stream_video_queue_full(stream))
         SleepConditionVariableCS(&stream->queue_cv, &stream->queue_cs, 10);
 
     if (reader->demux_shutdown || stream->queue_flushing || stream->selection == WMT_OFF)
@@ -2597,6 +2601,16 @@ static BOOL wm_stream_peek_pending_sample(struct wm_stream *stream, INT64 *pts)
     return has_sample;
 }
 
+static BOOL wm_stream_queue_is_full(struct wm_stream *stream)
+{
+    BOOL full;
+
+    EnterCriticalSection(&stream->queue_cs);
+    full = wm_stream_video_queue_full(stream);
+    LeaveCriticalSection(&stream->queue_cs);
+    return full;
+}
+
 static BOOL wm_stream_queue_is_eos(struct wm_stream *stream)
 {
     BOOL eos;
@@ -2897,7 +2911,9 @@ retry:
     {
         for (;;)
         {
-            struct wm_stream *first_active = NULL;
+            struct wm_stream *first_active = NULL, *earliest = NULL;
+            BOOL waiting = FALSE, queue_full = FALSE;
+            INT64 pending_pts, earliest_pts = 0;
             WORD i;
 
             for (i = 0; i < reader->stream_count; ++i)
@@ -2908,22 +2924,37 @@ retry:
                 if (!first_active)
                     first_active = stream;
 
-                if (wm_stream_peek_pending_sample(stream, NULL))
+                if (wm_stream_peek_pending_sample(stream, &pending_pts))
                 {
-                    hr = wm_reader_read_stream_sample(reader, stream, sample, pts, duration, flags);
-                    if (hr == S_OK)
-                        stream_number = stream->index + 1;
-                    else if (hr == NS_E_NO_MORE_SAMPLES)
-                        stream->eos = true;
-                    goto done;
+                    if (!earliest || pending_pts < earliest_pts)
+                    {
+                        earliest = stream;
+                        earliest_pts = pending_pts;
+                    }
+                    queue_full |= wm_stream_queue_is_full(stream);
                 }
-
-                if (wm_stream_queue_is_eos(stream))
+                else if (wm_stream_queue_is_eos(stream))
                 {
                     stream->eos = true;
                     if (first_active == stream)
                         first_active = NULL;
                 }
+                else
+                {
+                    waiting = TRUE;
+                }
+            }
+
+            /* Samples come in time order over all streams. A full queue stops the demux thread,
+             * so nothing more comes for the stream waited for. */
+            if (earliest && (!waiting || queue_full))
+            {
+                hr = wm_reader_read_stream_sample(reader, earliest, sample, pts, duration, flags);
+                if (hr == S_OK)
+                    stream_number = earliest->index + 1;
+                else if (hr == NS_E_NO_MORE_SAMPLES)
+                    earliest->eos = true;
+                goto done;
             }
 
             if (!first_active)

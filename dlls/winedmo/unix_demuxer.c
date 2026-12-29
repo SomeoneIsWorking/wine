@@ -709,7 +709,9 @@ static NTSTATUS demuxer_create_streams( struct demuxer *demuxer )
         {
             if (!(filter = av_bsf_get_by_name( "vc1_asftorcv" )))
             {
-                TRACE( "VC1 ASF bitstream filter unavailable, relying on demuxed packet normalization\n" );
+                /* ASF leaves out the frame start codes the transform's parser splits on. */
+                TRACE( "VC1 ASF bitstream filter unavailable, adding frame start codes\n" );
+                stream->vc1_asf_startcode_fallback = TRUE;
             }
             else
             {
