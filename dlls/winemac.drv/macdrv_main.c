@@ -437,7 +437,9 @@ static NTSTATUS macdrv_init(void *arg)
         return STATUS_UNSUCCESSFUL;
     }
 
-    macdrv_start_gcmouse_input();
+    /* held: a process that is never the active app gets no motion from GameController, and with it raw
+       input would take none from anywhere else */
+    if (!macdrv_hold_background()) macdrv_start_gcmouse_input();
     init_user_driver();
     return STATUS_SUCCESS;
 }

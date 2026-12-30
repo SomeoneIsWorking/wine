@@ -211,6 +211,7 @@ extern void macdrv_embed_present_opengl(WineOpenGLContext *context, WineContentV
 extern void macdrv_view_embed_gl_frame(WineContentView *view, IOSurfaceRef surface);
 extern int macdrv_hold_background(void);
 extern int macdrv_embed_get_screen(int *width, int *height);
+extern int macdrv_embed_get_screen_pixels(int *width, int *height);
 extern int macdrv_embed_get_cursor(CGPoint *pos);
 extern int macdrv_embed_set_cursor(CGPoint pos);
 extern int macdrv_embed_clip_cursor(CGRect rect);
