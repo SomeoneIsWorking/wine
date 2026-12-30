@@ -769,8 +769,8 @@ static UINT embed_update_display_devices(const struct gdi_device_manager *device
                                          int width, int height)
 {
     static const int sizes[][2] = { {640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 800},
-                                    {1280, 1024}, {1366, 768}, {1600, 900}, {1920, 1080}, {1920, 1200},
-                                    {2560, 1440}, {3840, 2160} };
+                                    {1280, 1024}, {1366, 768}, {1440, 900}, {1600, 900}, {1680, 1050},
+                                    {1920, 1080}, {1920, 1200}, {2560, 1440}, {2560, 1600}, {3840, 2160} };
     struct macdrv_gpu *gpus;
     INT gpu_count, count = 0, screen_w, screen_h, pixels_w, pixels_h;
     DEVMODEW current, modes[ARRAY_SIZE(sizes) + 2];
