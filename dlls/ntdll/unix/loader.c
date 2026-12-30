@@ -292,24 +292,40 @@ static WORD get_alt_machine( WORD machine )
     }
 }
 
+static int add_dll_paths( const char *list, int count )
+{
+    char *p, *copy;
+
+    if (!list) return count;
+    copy = strdup( list );
+    for (p = strtok( copy, ":" ); p; p = strtok( NULL, ":" )) dll_paths[count++] = strdup( p );
+    free( copy );
+    return count;
+}
+
+
+static int count_dll_paths( const char *list )
+{
+    int count = 1;
+
+    if (!list) return 0;
+    for ( ; *list; list++) if (*list == ':') count++;
+    return count;
+}
+
+
 static void set_dll_path(void)
 {
-    char *p, *path = getenv( "WINEDLLPATH" );
+    /* folders whose builtins come before Wine's own, such as another OpenGL for one program */
+    const char *first = getenv( "WINEDLLPATH_PREPEND" );
+    const char *path = getenv( "WINEDLLPATH" );
     int i, count = 0;
 
-    if (path) for (p = path, count = 1; *p; p++) if (*p == ':') count++;
+    dll_paths = malloc( (count_dll_paths( first ) + count_dll_paths( path ) + 2) * sizeof(*dll_paths) );
 
-    dll_paths = malloc( (count + 2) * sizeof(*dll_paths) );
-    count = 0;
-
+    count = add_dll_paths( first, count );
     if (!build_dir) dll_paths[count++] = dll_dir;
-
-    if (path)
-    {
-        path = strdup(path);
-        for (p = strtok( path, ":" ); p; p = strtok( NULL, ":" )) dll_paths[count++] = strdup( p );
-        free( path );
-    }
+    count = add_dll_paths( path, count );
 
     for (i = 0; i < count; i++) dll_path_maxlen = max( dll_path_maxlen, strlen(dll_paths[i]) );
     dll_paths[count] = NULL;
