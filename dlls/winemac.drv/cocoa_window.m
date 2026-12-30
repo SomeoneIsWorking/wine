@@ -48,6 +48,7 @@ static char embed_gl_layer_key;
 @interface WineWindow (Embed)
     - (void) embedReport:(BOOL)raised;
     - (void) embedGone;
+    - (void) embedRestore;
     - (void) embedMetalView:(WineMetalView*)view;
     - (void) embedPlaceMetal;
 @end
@@ -1424,7 +1425,9 @@ static inline BOOL stage_manager_enabled(void)
             macdrv_event_mask discard = event_mask_for_type(WINDOW_DID_UNMINIMIZE);
 
             pendingMinimize = FALSE;
-            if (state->minimized && ![self isMiniaturized])
+            if (macdrv_embed_active())
+                embedMinimized = state->minimized;  /* no Dock tile; the host's focus restores it */
+            else if (state->minimized && ![self isMiniaturized])
             {
                 if ([self wouldBeVisible])
                 {
@@ -4682,7 +4685,10 @@ static void embed_post_focus(BOOL focus)
 
     if (!window) return;
     if (focus)
+    {
         [[WineApplicationController sharedController] windowGotFocus:window];
+        [window embedRestore];
+    }
     else
         macdrv_window_lost_focus(window.hwnd);
 }
@@ -5087,6 +5093,12 @@ static NSView *embed_view_of_layer(NSView *view, CALayer *layer)
                 embed_dump_layers(root.layer, 0);
             });
         }
+    }
+
+    /* Direct3D 9 minimises a fullscreen game that loses the focus. */
+    - (void) embedRestore
+    {
+        if (embedMinimized) [self postDidUnminimizeEvent];
     }
 
     - (void) embedGone
