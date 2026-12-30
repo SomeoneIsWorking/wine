@@ -772,13 +772,14 @@ static UINT embed_update_display_devices(const struct gdi_device_manager *device
                                     {1280, 1024}, {1366, 768}, {1600, 900}, {1920, 1080}, {1920, 1200},
                                     {2560, 1440}, {3840, 2160} };
     struct macdrv_gpu *gpus;
-    INT gpu_count, count = 0, screen_w, screen_h;
-    DEVMODEW current, modes[ARRAY_SIZE(sizes) + 1];
+    INT gpu_count, count = 0, screen_w, screen_h, pixels_w, pixels_h;
+    DEVMODEW current, modes[ARRAY_SIZE(sizes) + 2];
     struct gdi_monitor monitor = { .rc_monitor = { 0, 0, width, height }, .rc_work = { 0, 0, width, height } };
     struct pci_id pci_id = { 0 };
     unsigned int i;
 
     macdrv_embed_get_screen(&screen_w, &screen_h);
+    macdrv_embed_get_screen_pixels(&pixels_w, &pixels_h);
     if (!macdrv_get_gpus(&gpus, &gpu_count) && gpu_count)
     {
         pci_id.vendor = gpus[0].vendor_id;
@@ -796,9 +797,10 @@ static UINT embed_update_display_devices(const struct gdi_device_manager *device
     device_manager->add_monitor(&monitor, param);
 
     for (i = 0; i < ARRAY_SIZE(sizes); i++)
-        if (sizes[i][0] <= screen_w && sizes[i][1] <= screen_h)
+        if (sizes[i][0] <= pixels_w && sizes[i][1] <= pixels_h)
             embed_devmode(&modes[count++], sizes[i][0], sizes[i][1]);
     embed_devmode(&modes[count++], screen_w, screen_h);
+    if (pixels_w != screen_w || pixels_h != screen_h) embed_devmode(&modes[count++], pixels_w, pixels_h);
     embed_devmode(&current, width, height);
     current.dmFields |= DM_POSITION;
     device_manager->add_modes(&current, count, modes, param);
@@ -816,9 +818,9 @@ void macdrv_embed_check_displays(void)
     static LONG checked;
 
     if (!macdrv_embed_active() || InterlockedExchange(&checked, TRUE)) return;
-    if (!macdrv_embed_get_screen(&width, &height)) return;
+    if (!macdrv_embed_get_screen_pixels(&width, &height)) return;
 
-    /* openSU's display offers no mode larger than its screen; the current mode may be a smaller one */
+    /* openSU's display offers no mode larger than its screen's pixels; the current mode may be a smaller one */
     for (i = 0; NtUserEnumDisplaySettings(NULL, i, &mode, 0); i++)
     {
         max_w = max(max_w, mode.dmPelsWidth);
