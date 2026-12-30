@@ -4580,15 +4580,16 @@ static BOOL embed_captured(void)
 
 static void embed_send(NSDictionary *message);
 
-/* openSU holds the Mac's pointer in place while the game has it captured */
+/* openSU holds the Mac's pointer in place while the game has it captured, and keeps it on the game while
+   it is only clipped */
 static void embed_report_pointer(void)
 {
-    static BOOL last;
-    BOOL captured = embed_captured();
+    static NSString *last = @"free";
+    NSString *now = embed_captured() ? @"held" : CGRectIsEmpty(embed_clip) ? @"free" : @"confined";
 
-    if (embed_fd < 0 || captured == last) return;
-    last = captured;
-    embed_send(@{ @"pointer": captured ? @"held" : @"free" });
+    if (embed_fd < 0 || now == last) return;
+    last = now;
+    embed_send(@{ @"pointer": now });
 }
 
 static CGPoint embed_clipped(CGPoint pt)
@@ -4784,13 +4785,9 @@ static void embed_handle_message(NSDictionary *msg)
     }
     else if ([(d = msg[@"relative"]) isKindOfClass:[NSDictionary class]])
     {
+        struct raw_mouse raw = {.count = 1};
         int dx, dy;
 
-        if (!embed_captured())
-        {
-            embed_rel_x = embed_rel_y = 0;
-            return;
-        }
         if (!(window = embed_key_window())) return;
         /* game-window points, as "mouse"; the fraction carries to the next move */
         embed_rel_x += [d[@"dx"] doubleValue];
@@ -4800,10 +4797,18 @@ static void embed_handle_message(NSDictionary *msg)
         embed_rel_x -= dx;
         embed_rel_y -= dy;
         if (!dx && !dy) return;
+        raw.data[0].x = dx;
+        raw.data[0].y = dy;
+        if (!embed_captured())
+        {
+            /* "mouse" moves the cursor; raw input has its motion from here, past the screen's edge too */
+            macdrv_send_mouse_input(window.hwnd, MOUSEEVENTF_MOVE_NOCOALESCE, 0, 0, 0, embed_now_ms(), &raw);
+            return;
+        }
         embed_cursor.x += dx;
         embed_cursor.y += dy;
         embed_cursor = embed_clipped(embed_cursor);
-        macdrv_send_mouse_input(window.hwnd, 0, dx, dy, 0, embed_now_ms(), NULL);
+        macdrv_send_mouse_input(window.hwnd, 0, dx, dy, 0, embed_now_ms(), &raw);
     }
 }
 

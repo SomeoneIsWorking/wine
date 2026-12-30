@@ -953,7 +953,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
         if (macdrv_embed_active())
         {
             /* openSU shows or hides the cursor over the game; the system cursor is left alone */
-            macdrv_embed_cursor_hidden(clientWantsCursorHidden);
+            macdrv_embed_cursor_hidden(clientWantsCursorHidden || cursorIsBlank);
             return;
         }
         if (macdrv_hold_background())
@@ -1026,6 +1026,22 @@ static NSString* WineLocalizedString(unsigned int stringID)
         }
     }
 
+    /* a game that draws its own cursor may give Windows one with nothing in it */
+    static BOOL image_is_blank(CGImageRef image)
+    {
+        size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image), i;
+        NSMutableData *alpha = [NSMutableData dataWithLength:width * height];
+        const unsigned char *bytes = alpha.bytes;
+        CGContextRef context;
+
+        if (!(context = CGBitmapContextCreate(alpha.mutableBytes, width, height, 8, width, NULL,
+                                              (CGBitmapInfo)kCGImageAlphaOnly))) return FALSE;
+        CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
+        CGContextRelease(context);
+        for (i = 0; i < width * height; i++) if (bytes[i]) return FALSE;
+        return TRUE;
+    }
+
     - (void) setCursor
     {
         NSDictionary* frame = cursorFrames[cursorFrame];
@@ -1038,6 +1054,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
         if (!CGPointMakeWithDictionaryRepresentation(hotSpotDict, &hotSpot))
             hotSpot = CGPointZero;
         hotSpot = cgpoint_mac_from_win(hotSpot);
+        cursorIsBlank = macdrv_embed_active() && image_is_blank(cgimage);
         self.cursor = [[[NSCursor alloc] initWithImage:image hotSpot:NSPointFromCGPoint(hotSpot)] autorelease];
         [image release];
         [self unhideCursor];
@@ -1067,6 +1084,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
         self.cursorFrames = frames;
         cursorFrame = 0;
+        cursorIsBlank = FALSE;
         [cursorTimer invalidate];
         self.cursorTimer = nil;
 
