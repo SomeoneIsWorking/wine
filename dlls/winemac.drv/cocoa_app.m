@@ -2612,14 +2612,14 @@ int macdrv_set_cursor_position(CGPoint pos)
  * to or larger than the whole desktop region, the cursor is unclipped.
  * Returns zero on failure, non-zero on success.
  */
-int macdrv_clip_cursor(CGRect r)
+int macdrv_clip_cursor(CGRect r, int whole_screen)
 {
     __block int ret;
 
     /* held: clipping would detach the user's own pointer (embedded, openSU sends relative motion instead) */
     if (macdrv_hold_background())
     {
-        OnMainThread(^{ macdrv_embed_clip_cursor(r); });
+        OnMainThread(^{ macdrv_embed_clip_cursor(r, whole_screen); });
         return TRUE;
     }
 

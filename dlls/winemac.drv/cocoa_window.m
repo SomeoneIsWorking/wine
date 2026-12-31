@@ -4471,7 +4471,8 @@ static void *embed_focus_hwnd;
 static BOOL embed_has_focus;
 static int embed_buttons;
 static CGPoint embed_cursor;                  /* Wine's cursor position, Wine coords */
-static CGRect embed_clip = {{0, 0}, {0, 0}};  /* the game's ClipCursor rect, empty when not clipped */
+static CGRect embed_clip = {{0, 0}, {0, 0}};  /* the ClipCursor rect, empty when not clipped */
+static BOOL embed_clip_whole;                 /* it is Wine's own for a fullscreen window, not the game's */
 static BOOL embed_hidden, embed_warped;       /* cursor hidden; the game moved it while hidden */
 static double embed_rel_x, embed_rel_y;       /* relative motion not yet posted, pixels */
 static int embed_screen_w, embed_screen_h;
@@ -4584,11 +4585,11 @@ static BOOL embed_captured(void)
 static void embed_send(NSDictionary *message);
 
 /* openSU holds the Mac's pointer in place while the game has it captured, and keeps it on the game while
-   it is only clipped */
+   it is only clipped by the game itself */
 static void embed_report_pointer(void)
 {
     static NSString *last = @"free";
-    NSString *now = embed_captured() ? @"held" : CGRectIsEmpty(embed_clip) ? @"free" : @"confined";
+    NSString *now = embed_captured() ? @"held" : CGRectIsEmpty(embed_clip) || embed_clip_whole ? @"free" : @"confined";
 
     if (embed_fd < 0 || now == last) return;
     last = now;
@@ -4611,11 +4612,12 @@ int macdrv_embed_set_cursor(CGPoint pos)
     return TRUE;
 }
 
-/* Main thread. The game's ClipCursor rect in Wine coords, or an infinite one to release it. */
-int macdrv_embed_clip_cursor(CGRect rect)
+/* Main thread. The ClipCursor rect in Wine coords, or an infinite one to release it. */
+int macdrv_embed_clip_cursor(CGRect rect, int whole_screen)
 {
     if (!macdrv_embed_active()) return FALSE;
     embed_clip = CGRectIsInfinite(rect) ? CGRectZero : rect;
+    embed_clip_whole = whole_screen;
     embed_cursor = embed_clipped(embed_cursor);  /* as the server moves its own */
     embed_report_pointer();
     return TRUE;

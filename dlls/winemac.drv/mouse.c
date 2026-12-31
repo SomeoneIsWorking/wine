@@ -646,11 +646,15 @@ void macdrv_DestroyCursorIcon(HCURSOR cursor)
 BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
 {
     CGRect rect;
+    BOOL whole = FALSE;
 
     TRACE("%s %u\n", wine_dbgstr_rect(clip), reset);
 
     if (!reset && clip)
     {
+        /* win32u drops a game's own clip of this size: this one is its own, for any fullscreen window */
+        RECT screen = NtUserGetVirtualScreenRect(MDT_RAW_DPI);
+        whole = EqualRect(clip, &screen);
         rect = CGRectMake(clip->left, clip->top, max(1, clip->right - clip->left),
                           max(1, clip->bottom - clip->top));
     }
@@ -660,7 +664,7 @@ BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
     /* FIXME: This needs to be done not just in this process but in all of the
        ones for this WINEPREFIX.  Broadcast a message to do that. */
 
-    return macdrv_clip_cursor(rect);
+    return macdrv_clip_cursor(rect, whole);
 }
 
 
